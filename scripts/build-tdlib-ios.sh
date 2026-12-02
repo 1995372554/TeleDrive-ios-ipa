@@ -59,7 +59,10 @@ if [ ! -f "$TD/td/generate/auto/td/telegram/td_api.cpp" ]; then
   mkdir -p "$TD/native-build"
   (
     cd "$TD/native-build"
-    cmake -DCMAKE_BUILD_TYPE=Release -DTD_ENABLE_LTO=OFF "$TD"
+    # TDLib 1.8.0 declares cmake_minimum_required(VERSION 3.1). CMake 4 removed
+    # compatibility with < 3.5 and aborts configuration, so raise the policy floor
+    # for both the host and the device configure steps.
+    cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 -DCMAKE_BUILD_TYPE=Release -DTD_ENABLE_LTO=OFF "$TD"
     cmake --build . --target prepare_cross_compiling -j "$JOBS"
   )
 fi
@@ -124,7 +127,7 @@ rm -rf "$BUILD" "$INSTALL"
 mkdir -p "$BUILD" "$INSTALL"
 (
   cd "$BUILD"
-  cmake "$TD" \
+  cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 "$TD" \
     -DCMAKE_BUILD_TYPE=Release \
     -DCMAKE_TOOLCHAIN_FILE="$TD/CMake/iOS.cmake" \
     -DIOS_PLATFORM="$IOS_PLATFORM" \
