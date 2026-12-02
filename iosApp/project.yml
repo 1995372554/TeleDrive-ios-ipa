@@ -30,9 +30,12 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         TARGETED_DEVICE_FAMILY: "1,2"
         # The Kotlin framework is static, so it is linked rather than embedded.
+        # Release, not debug: a Debug xcodebuild now emits TeleDrive.debug.dylib
+        # (45 MB) and leaves a 70 KB stub as the executable, which is a fragile
+        # shape to sign and sideload. Release links one real binary.
         FRAMEWORK_SEARCH_PATHS:
           - $(inherited)
-          - $(SRCROOT)/../shared/build/bin/iosArm64/debugFramework
+          - $(SRCROOT)/../shared/build/bin/iosArm64/releaseFramework
         # libtdjson.a is produced by scripts/build-tdlib-ios.sh with OpenSSL folded in.
         LIBRARY_SEARCH_PATHS:
           - $(inherited)
@@ -70,7 +73,7 @@ targets:
           fi
 
           TDLIB_LIB="native/tdjson/lib/libtdjson.a"
-          KOTLIN_FRAMEWORK="shared/build/bin/iosArm64/debugFramework/Shared.framework"
+          KOTLIN_FRAMEWORK="shared/build/bin/iosArm64/releaseFramework/Shared.framework"
 
           # Invoked through bash rather than ./, because the executable bit does
           # not survive a zip round trip and a lost bit is a confusing failure.
@@ -89,7 +92,7 @@ targets:
               echo "error: gradlew not found in $REPO_ROOT." >&2
               exit 1
             fi
-            bash ./gradlew :shared:linkDebugFrameworkIosArm64 --stacktrace
+            bash ./gradlew :shared:linkReleaseFrameworkIosArm64 --stacktrace
           fi
 
           echo "Pre-build artifacts are in place."
