@@ -69,7 +69,7 @@ jobs:
           lipo -info native/tdjson/lib/libtdjson.a
 
       - name: Build Kotlin framework
-        run: bash ./gradlew :shared:linkDebugFrameworkIosArm64 --stacktrace
+        run: bash ./gradlew :shared:linkReleaseFrameworkIosArm64 --stacktrace
 
       - name: Install XcodeGen
         run: brew install xcodegen
@@ -90,7 +90,7 @@ jobs:
             -project TeleDrive.xcodeproj \
             -scheme TeleDrive \
             -sdk iphoneos \
-            -configuration Debug \
+            -configuration Release \
             -destination 'generic/platform=iOS' \
             -derivedDataPath build \
             CODE_SIGNING_ALLOWED=NO \
