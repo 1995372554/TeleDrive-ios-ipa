@@ -1,6 +1,7 @@
 package com.drdisagree.teledrive.core.telegram.tdjson
 
 import com.drdisagree.teledrive.core.common.SafeLog
+import kotlin.concurrent.Volatile
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
