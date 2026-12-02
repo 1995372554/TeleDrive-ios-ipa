@@ -182,11 +182,24 @@ ls -l "$OUT/include/td/telegram/td_json_client.h"
 
 # Guard against a silently thin archive: these come from TDLib and OpenSSL respectively and
 # must both be present, or the app fails to link later with no hint about the cause.
+#
+# nm output goes to a file first, on purpose. Piping nm into `grep -q` lets grep exit on the
+# first match, which kills nm with SIGPIPE; because this script runs with `set -o pipefail`,
+# that makes the whole pipeline report 141 and the symbol then reads as missing even when it
+# is right there. That mistake cost one CI round.
+NM_OUT=$(mktemp)
+nm -g "$OUT/lib/libtdjson.a" 2>/dev/null > "$NM_OUT" || true
+echo "external symbols in merged archive: $(grep -c ' T _' "$NM_OUT" || true)"
 for symbol in td_create_client_id SSL_CTX_new; do
-  if nm -g "$OUT/lib/libtdjson.a" 2>/dev/null | grep -q " T _${symbol}$"; then
+  PATTERN=" T _${symbol}\$"
+  if grep -qE "$PATTERN" "$NM_OUT"; then
     echo "ok: $symbol exported"
   else
     echo "missing symbol in merged archive: $symbol" >&2
+    echo "entries mentioning it:" >&2
+    grep -F "$symbol" "$NM_OUT" >&2 || echo "  (none)" >&2
+    rm -f "$NM_OUT"
     exit 5
   fi
 done
+rm -f "$NM_OUT"
