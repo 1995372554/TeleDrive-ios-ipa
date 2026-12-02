@@ -12,7 +12,7 @@ on:
 
 jobs:
   ipa:
-    runs-on: macos-15
+    runs-on: macos-26
     timeout-minutes: 120
 
     steps:
@@ -20,8 +20,8 @@ jobs:
 
       - name: Select Xcode
         run: |
-          # /Applications/Xcode.app defaults to 16.4 (iOS 18.5 SDK) on this image. The app
-          # targets iOS 26, so prefer the newest 26.x SDK and fall back if it is absent.
+          # macos-26 ships Xcode 26.6 as the default (/Applications/Xcode.app). This selector
+          # keeps the build on a 26.x toolchain even if a newer image flips the default.
           XCODE_APP=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1)
           if [ -z "$XCODE_APP" ]; then
             echo "No Xcode 26 found; falling back to the default" >&2
