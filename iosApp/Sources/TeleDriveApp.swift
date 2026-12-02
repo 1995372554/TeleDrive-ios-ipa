@@ -153,20 +153,23 @@ final class AppModel: ObservableObject {
             self.model = model
         }
 
+        // The facade invokes these on the main queue, but the protocol methods are
+        // nonisolated, so Swift rejects touching @MainActor state directly. Hops are cheap
+        // and keep the code correct even if the facade's dispatch ever changes.
         func onAuthChanged(state: AuthSnapshot) {
-            model?.auth = state
+            Task { @MainActor in model?.auth = state }
         }
 
         func onConnectionChanged(state: ConnectionSnapshot) {
-            model?.connection = state
+            Task { @MainActor in model?.connection = state }
         }
 
         func onDrivesChanged(drives: [DriveSnapshot]) {
-            model?.drives = drives
+            Task { @MainActor in model?.drives = drives }
         }
 
         func onDownloadsChanged(downloads: [DownloadSnapshot]) {
-            model?.downloads = downloads
+            Task { @MainActor in model?.downloads = downloads }
         }
     }
 }

@@ -104,7 +104,8 @@ struct FilesView: View {
     private func loadMore() {
         guard !loading else { return }
         loading = true
-        model.loadFiles(chatId: drive.chatId, fromMessageId: nextFrom) { page, next, message in
+        // FilePageSnapshot already carries nextFromMessageId, so the callback is (page, error).
+        model.loadFiles(chatId: drive.chatId, fromMessageId: nextFrom) { page, message in
             loading = false
             if let message {
                 model.lastError = message
