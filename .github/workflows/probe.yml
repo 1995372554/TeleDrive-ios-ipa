@@ -1,0 +1,18 @@
+name: probe
+on: workflow_dispatch
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - run: echo "linux runner ok"; uname -a
+  mac:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - run: echo "macos runner ok"; sw_vers
+  mac26:
+    runs-on: macos-26
+    timeout-minutes: 20
+    steps:
+      - run: echo "macos-26 ok"; sw_vers
