@@ -1,0 +1,41 @@
+# TDLib JSON interface bindings for Kotlin/Native.
+#
+# A .def file is a properties file, not C source. Everything before the `---` separator is
+# configuration; everything after it is fed to Clang as a header.
+#
+# The declarations are spelled out here instead of using `headers = td/telegram/td_json_client.h`
+# so that cinterop never needs the TDLib source tree or its include directory to exist. TDLib does
+# publish that header and the build script copies it to native/tdjson/include, but binding it by
+# path turns a missing copy into a hard cinterop failure, while these four prototypes are all the
+# transport actually calls.
+#
+# Only the id-based functions are declared. TDLib deprecated the `td_json_client_create` family in
+# their favour, and only the id-based ones survive into TDLib 2.0.
+
+package = com.drdisagree.teledrive.core.telegram.tdjson.cinterop
+
+---
+
+/*
+ * Creates a new TDLib client id. The instance is torn down when it answers `close`.
+ */
+int td_create_client_id(void);
+
+/*
+ * Sends a request to the client. Safe to call from any thread.
+ */
+void td_send(int client_id, const char *request);
+
+/*
+ * Receives one update or response as a NUL terminated JSON string.
+ *
+ * The returned pointer is owned by TDLib and stays valid only until the next call, so the caller
+ * must copy the string before receiving again. Never call this concurrently for one client.
+ * Returns NULL when the timeout expires.
+ */
+const char *td_receive(double timeout);
+
+/*
+ * Runs a request synchronously and returns its result, or NULL on failure.
+ */
+const char *td_execute(const char *request);

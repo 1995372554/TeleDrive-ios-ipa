@@ -1,0 +1,95 @@
+name: TeleDrive
+options:
+  bundleIdPrefix: com.drdisagree.teledrive
+  deploymentTarget:
+    iOS: "16.0"
+  createIntermediateGroups: true
+
+settings:
+  base:
+    SWIFT_VERSION: "5.9"
+    # The pre-build phase below writes outside the target directory, which the
+    # script sandbox blocks. XcodeGen emits a normal shell phase, so this has to
+    # stay NO for the Kotlin framework and libtdjson.a to be produced.
+    ENABLE_USER_SCRIPT_SANDBOXING: NO
+
+targets:
+  TeleDrive:
+    type: application
+    platform: iOS
+    sources:
+      - path: Sources
+      - path: Resources
+        excludes:
+          - Info.plist
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.drdisagree.teledrive.ios
+        PRODUCT_NAME: TeleDrive
+        INFOPLIST_FILE: Resources/Info.plist
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1,2"
+        # The Kotlin framework is static, so it is linked rather than embedded.
+        FRAMEWORK_SEARCH_PATHS:
+          - $(inherited)
+          - $(SRCROOT)/../shared/build/bin/iosArm64/debugFramework
+        # libtdjson.a is produced by scripts/build-tdlib-ios.sh with OpenSSL folded in.
+        LIBRARY_SEARCH_PATHS:
+          - $(inherited)
+          - $(SRCROOT)/../native/tdjson/lib
+        OTHER_LDFLAGS:
+          - $(inherited)
+          - -framework
+          - Shared
+          - -ltdjson
+          - -lz
+          - -lresolv
+          - -lc++
+    preBuildScripts:
+      # Xcode has no idea how to produce Shared.framework or libtdjson.a, and a
+      # plain xcodebuild does not run Gradle. Remote builders (ios-builder and
+      # friends) assume the Gradle work happens inside an Xcode build phase, so
+      # this phase is what makes a bare `xcodebuild` self-sufficient.
+      #
+      # Both steps are skipped when their outputs already exist, so this is a
+      # no-op on a machine where the CI or a previous build already populated
+      # them, and it stays cheap on an incremental build.
+      - name: Build Kotlin framework and TDLib
+        basedOnDependencyAnalysis: false
+        script: |
+          set -euo pipefail
+
+          REPO_ROOT="${SRCROOT}/.."
+          cd "$REPO_ROOT"
+
+          # Set by the bundled workflow, which builds these two artifacts in
+          # dedicated steps with caching. Avoids doing the work twice.
+          if [ "${TELEDRIVE_PREBUILT:-0}" = "1" ]; then
+            echo "TELEDRIVE_PREBUILT=1 -- using the artifacts prepared by the workflow."
+            exit 0
+          fi
+
+          TDLIB_LIB="native/tdjson/lib/libtdjson.a"
+          KOTLIN_FRAMEWORK="shared/build/bin/iosArm64/debugFramework/Shared.framework"
+
+          # Invoked through bash rather than ./, because the executable bit does
+          # not survive a zip round trip and a lost bit is a confusing failure.
+          if [ ! -f "$TDLIB_LIB" ]; then
+            echo "libtdjson.a missing -- building TDLib for iOS device (this takes a while)."
+            if [ ! -f scripts/build-tdlib-ios.sh ]; then
+              echo "error: scripts/build-tdlib-ios.sh is missing." >&2
+              exit 1
+            fi
+            bash scripts/build-tdlib-ios.sh device
+          fi
+
+          if [ ! -d "$KOTLIN_FRAMEWORK" ]; then
+            echo "Shared.framework missing -- linking the Kotlin framework."
+            if [ ! -f gradlew ]; then
+              echo "error: gradlew not found in $REPO_ROOT." >&2
+              exit 1
+            fi
+            bash ./gradlew :shared:linkDebugFrameworkIosArm64 --stacktrace
+          fi
+
+          echo "Pre-build artifacts are in place."

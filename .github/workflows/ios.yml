@@ -1,0 +1,118 @@
+name: ios
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master, main]
+    paths:
+      - "shared/**"
+      - "iosApp/**"
+      - "scripts/**"
+      - ".github/workflows/ios.yml"
+
+jobs:
+  ipa:
+    runs-on: macos-15
+    timeout-minutes: 120
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Select Xcode
+        run: |
+          # /Applications/Xcode.app defaults to 16.4 (iOS 18.5 SDK) on this image. The app
+          # targets iOS 26, so prefer the newest 26.x SDK and fall back if it is absent.
+          XCODE_APP=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1)
+          if [ -z "$XCODE_APP" ]; then
+            echo "No Xcode 26 found; falling back to the default" >&2
+            XCODE_APP=/Applications/Xcode.app
+          fi
+          echo "Using $XCODE_APP"
+          # TDLib's CMake toolchain needs a full Xcode, not just the command line tools.
+          sudo xcode-select -s "$XCODE_APP/Contents/Developer"
+          xcodebuild -version
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Cache Gradle and Konan
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+            ~/.konan
+          key: ${{ runner.os }}-kmp-${{ hashFiles('gradle/libs.versions.toml', '**/*.gradle.kts') }}
+          restore-keys: ${{ runner.os }}-kmp-
+
+      - name: Cache TDLib
+        id: tdlib-cache
+        uses: actions/cache@v4
+        with:
+          path: native/tdjson
+          # Keyed on the pinned TDLib tag inside the script, so bumping the version rebuilds.
+          key: tdlib-1.8.0-ios-device-${{ runner.os }}
+
+      - name: Build TDLib for iOS device
+        if: steps.tdlib-cache.outputs.cache-hit != 'true'
+        run: |
+          chmod +x scripts/build-tdlib-ios.sh
+          # JOBS comes from the environment; the script takes only the platform as an argument.
+          TD_JOBS=4 ./scripts/build-tdlib-ios.sh device
+
+      - name: Verify TDLib artifacts
+        run: |
+          test -f native/tdjson/lib/libtdjson.a || { echo "libtdjson.a missing"; exit 1; }
+          test -f native/tdjson/include/td/telegram/td_json_client.h || { echo "headers missing"; exit 1; }
+          lipo -info native/tdjson/lib/libtdjson.a
+
+      - name: Build Kotlin framework
+        run: bash ./gradlew :shared:linkDebugFrameworkIosArm64 --stacktrace
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: iosApp
+        run: xcodegen generate
+
+      - name: Build app (unsigned)
+        working-directory: iosApp
+        # The two artifacts above were already produced by their own cached
+        # steps, so tell the Xcode pre-build phase to stand down instead of
+        # rebuilding TDLib inside xcodebuild.
+        env:
+          TELEDRIVE_PREBUILT: "1"
+        run: |
+          xcodebuild \
+            -project TeleDrive.xcodeproj \
+            -scheme TeleDrive \
+            -sdk iphoneos \
+            -configuration Debug \
+            -destination 'generic/platform=iOS' \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGN_ENTITLEMENTS="" \
+            build
+
+      - name: Package unsigned ipa
+        run: |
+          APP_PATH=$(find iosApp/build -name "TeleDrive.app" -type d | head -n 1)
+          test -n "$APP_PATH" || { echo "TeleDrive.app not produced"; exit 1; }
+          echo "packaging $APP_PATH"
+          mkdir -p Payload
+          cp -R "$APP_PATH" Payload/
+          zip -qry TeleDrive-unsigned.ipa Payload
+          ls -lh TeleDrive-unsigned.ipa
+          # Bundled id must match Info.plist, otherwise sideloaders reject the archive.
+          /usr/libexec/PlistBuddy -c "Print :CFBundleIdentifier" "Payload/TeleDrive.app/Info.plist"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TeleDrive-unsigned-ipa
+          path: TeleDrive-unsigned.ipa
+          if-no-files-found: error

@@ -1,0 +1,552 @@
+package com.drdisagree.teledrive.ios
+
+import com.drdisagree.teledrive.core.crypto.RootKeyCredentialCipher
+import com.drdisagree.teledrive.core.crypto.RootKeyTdlibDatabaseKeyProvider
+import com.drdisagree.teledrive.core.files.IosStorageDirectories
+import com.drdisagree.teledrive.core.telegram.RemoteDocument
+import com.drdisagree.teledrive.core.telegram.StorageChannel
+import com.drdisagree.teledrive.core.telegram.TelegramAuthState
+import com.drdisagree.teledrive.core.telegram.TelegramClient
+import com.drdisagree.teledrive.core.telegram.TelegramConnectionState
+import com.drdisagree.teledrive.core.telegram.TelegramCredentials
+import com.drdisagree.teledrive.core.telegram.TelegramDownloadEvent
+import com.drdisagree.teledrive.core.telegram.TelegramUser
+import com.drdisagree.teledrive.core.telegram.tdjson.CInteropTdJsonTransport
+import com.drdisagree.teledrive.core.telegram.tdjson.TdJsonEngine
+import com.drdisagree.teledrive.core.telegram.tdjson.TdJsonTelegramClient
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
+
+/**
+ * The single type the SwiftUI shell talks to.
+ *
+ * Kotlin/Native exports suspend functions to Objective-C as completion-handler methods. That is
+ * workable but reads badly in Swift, so every such call is funnelled through here: the shell gets
+ * plain callbacks and observable snapshots, and never touches `KotlinUnit`, `AppResult`, or a
+ * generic type that Objective-C cannot express.
+ *
+ * [rootKey] comes from the Keychain and is read once by Swift. Everything else - the TDLib session
+ * key, the credentials cipher - is derived from it inside Kotlin, so no second secret exists to
+ * keep in sync, and a lost Keychain item loses all derived keys together rather than leaving the
+ * session database and the stored credentials disagreeing.
+ */
+class IosAppFacade(
+    /** Base64 of the 32-byte Keychain root key; see [RootKeyMaterial] for why it is text. */
+    rootKeyBase64: String,
+    private val directories: IosStorageDirectories,
+    clientVersion: String
+) {
+
+    // Randomness is not injected. It used to be a Swift-supplied `SecureRandomSource`, which
+    // meant the shell had to construct a Kotlin ByteArray across the Objective-C bridge - a
+    // signature nobody could verify without Xcode. arc4random_buf is the kernel generator on
+    // Darwin, so keeping it in Kotlin removes the bridge and removes a silent way to ship weak
+    // nonces. See Arc4RandomSource for why that matters to ChaCha20.
+    private val secureRandom: SecureRandomSource = Arc4RandomSource
+
+    private val rootKey: RootKeyMaterial =
+        RootKeyMaterial.resolve(rootKeyBase64) { size -> secureRandom.nextBytes(size) }
+
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+
+    private val transport = CInteropTdJsonTransport()
+
+    private val engine = TdJsonEngine(transport, scope)
+
+    private val databaseKeyProvider = RootKeyTdlibDatabaseKeyProvider(rootKey.bytes)
+
+    /**
+     * Kept because the shell's settings screen stores the Telegram API credentials through it. The
+     * cipher is derived, not stored: same root key, same result, every launch.
+     */
+    val credentialCipher: RootKeyCredentialCipher =
+        RootKeyCredentialCipher(rootKey.bytes) { size -> secureRandom.nextBytes(size) }
+
+    /**
+     * Non-null only when the stored key was missing or the wrong length and had to be minted
+     * again. The shell writes it back to the Keychain; until it does, every launch would start
+     * from a new session database, which is exactly the restore-mismatch upstream deletes the
+     * old one for.
+     */
+    val rootKeyBase64ToPersist: String? = if (rootKey.wasRecreated) rootKey.base64 else null
+
+    private val client: TelegramClient = TdJsonTelegramClient(
+        transport = transport,
+        scope = scope,
+        databaseKey = databaseKeyProvider.databaseKey(),
+        // The client appends "tdlib-db" and "tdlib-files" itself, so it wants the app root.
+        filesDirectory = directories.root.toString(),
+        clientVersion = clientVersion,
+        // The engine streams downloads itself; this hook exists for callers that resolve a path
+        // they already own, and the shell has none.
+        readFile = { null }
+    )
+
+    // ---- observable state -----------------------------------------------------------------
+
+    // StateFlow does not bridge usefully to Swift: it exports as an opaque object with no
+    // subscription SwiftUI can drive a redraw from. The shell registers an observer instead and
+    // is pushed values on the main thread, which is what SwiftUI requires for state mutation.
+
+    private val _auth = MutableStateFlow<AuthSnapshot>(AuthSnapshot.of(AuthStatus.UNINITIALIZED))
+    private val _connection = MutableStateFlow<ConnectionSnapshot>(ConnectionSnapshot.WAITING_FOR_NETWORK)
+    private val _drives = MutableStateFlow<List<DriveSnapshot>>(emptyList())
+    private val _downloads = MutableStateFlow<Map<String, DownloadSnapshot>>(emptyMap())
+
+    /** Latest values, so a late observer does not start from a blank screen. */
+    fun currentAuth(): AuthSnapshot = _auth.value
+    fun currentConnection(): ConnectionSnapshot = _connection.value
+    fun currentDrives(): List<DriveSnapshot> = _drives.value
+    fun currentDownloads(): List<DownloadSnapshot> = _downloads.value.values.toList()
+
+    private var observer: IosAppObserver? = null
+
+    /**
+     * Registers the shell's observer; passing `null` unregisters it. Every callback arrives on the
+     * main thread. Current values are replayed at once so the observer never renders an empty
+     * state that was already known.
+     */
+    fun setObserver(observer: IosAppObserver?) {
+        this.observer = observer
+        observer ?: return
+        dispatch { it.onAuthChanged(_auth.value) }
+        dispatch { it.onConnectionChanged(_connection.value) }
+        dispatch { it.onDrivesChanged(_drives.value) }
+        dispatch { it.onDownloadsChanged(_downloads.value.values.toList()) }
+    }
+
+    private fun dispatch(block: (IosAppObserver) -> Unit) {
+        val target = observer ?: return
+        scope.launch(Dispatchers.Main) { block(target) }
+    }
+
+    private fun publishDrives(list: List<DriveSnapshot>) {
+        _drives.value = list
+        dispatch { it.onDrivesChanged(list) }
+    }
+
+    private fun publishDownloads() {
+        val list = _downloads.value.values.toList()
+        dispatch { it.onDownloadsChanged(list) }
+    }
+
+    init {
+        scope.launch {
+            client.authState.collect {
+                _auth.value = it.toSnapshot()
+                dispatch { observer -> observer.onAuthChanged(_auth.value) }
+            }
+        }
+        scope.launch {
+            client.connectionState.collect {
+                _connection.value = it.toSnapshot()
+                dispatch { observer -> observer.onConnectionChanged(_connection.value) }
+            }
+        }
+    }
+
+    // ---- lifecycle ------------------------------------------------------------------------
+
+    fun start() {
+        engine.start()
+    }
+
+    /** Stops TDLib cleanly; the engine drains its receive loop so the session database closes. */
+    fun shutdown(onDone: () -> Unit) {
+        scope.launch {
+            runCatching { engine.close() }
+            onDone()
+        }
+    }
+
+    // ---- authentication -------------------------------------------------------------------
+
+    fun submitCredentials(apiId: Int, apiHash: String, onResult: (String?) -> Unit) {
+        scope.launch {
+            onResult(
+                runCatching { client.start(TelegramCredentials(apiId = apiId, apiHash = apiHash)) }
+                    .exceptionOrNull()
+                    ?.message
+            )
+        }
+    }
+
+    fun submitPhoneNumber(phoneNumber: String, onResult: (String?) -> Unit) =
+        unitCall(onResult) { client.submitPhoneNumber(phoneNumber) }
+
+    fun submitCode(code: String, onResult: (String?) -> Unit) =
+        unitCall(onResult) { client.submitCode(code) }
+
+    fun submitEmailAddress(email: String, onResult: (String?) -> Unit) =
+        unitCall(onResult) { client.submitEmailAddress(email) }
+
+    fun submitEmailCode(code: String, onResult: (String?) -> Unit) =
+        unitCall(onResult) { client.submitEmailCode(code) }
+
+    fun submitPassword(password: String, onResult: (String?) -> Unit) =
+        unitCall(onResult) { client.submitPassword(password) }
+
+    fun requestQrCodeAuthentication(onResult: (String?) -> Unit) =
+        unitCall(onResult) { client.requestQrCodeAuthentication() }
+
+    fun resendCode(onResult: (String?) -> Unit) =
+        unitCall(onResult) { client.resendCode() }
+
+    fun restartAuthentication(onResult: (String?) -> Unit) =
+        unitCall(onResult) { client.restartAuthentication() }
+
+    fun logout(onResult: (String?) -> Unit) =
+        unitCall(onResult) { client.logout() }
+
+    fun currentUser(onResult: (UserSnapshot?, String?) -> Unit) {
+        scope.launch {
+            runCatching { client.getCurrentUser() }
+                .onSuccess { onResult(it.toSnapshot(), null) }
+                .onFailure { onResult(null, it.message) }
+        }
+    }
+
+    // ---- drives ---------------------------------------------------------------------------
+
+    fun refreshDrives(onResult: (String?) -> Unit) {
+        scope.launch {
+            runCatching { client.listStorageChannels() }
+                .onSuccess { list ->
+                    publishDrives(list.map { it.toSnapshot() })
+                    onResult(null)
+                }
+                .onFailure { onResult(it.message) }
+        }
+    }
+
+    fun createDrive(label: String, onResult: (DriveSnapshot?, String?) -> Unit) {
+        scope.launch {
+            runCatching { client.createStorageChannel(label) }
+                .onSuccess { channel ->
+                    publishDrives(_drives.value + channel.toSnapshot())
+                    onResult(channel.toSnapshot(), null)
+                }
+                .onFailure { onResult(null, it.message) }
+        }
+    }
+
+    fun renameDrive(chatId: Long, label: String, onResult: (String?) -> Unit) =
+        unitCall(onResult) { client.renameStorageChannel(chatId, label) }
+
+    fun deleteDrive(chatId: Long, onResult: (String?) -> Unit) {
+        scope.launch {
+            runCatching { client.deleteStorageChannel(chatId) }
+                .onSuccess {
+                    publishDrives(_drives.value.filterNot { it.chatId == chatId })
+                    onResult(null)
+                }
+                .onFailure { onResult(it.message) }
+        }
+    }
+
+    // ---- files ----------------------------------------------------------------------------
+
+    /**
+     * @param onResult receives the page, the cursor for the next page (0 when done) and an error.
+     */
+    fun listFiles(
+        chatId: Long,
+        fromMessageId: Long,
+        limit: Int,
+        onResult: (FilePageSnapshot?, String?) -> Unit
+    ) {
+        scope.launch {
+            runCatching { client.fetchDocuments(chatId, fromMessageId, limit) }
+                .onSuccess { page ->
+                    onResult(
+                        FilePageSnapshot(page.documents.map { it.toSnapshot() }, page.nextFromMessageId),
+                        null
+                    )
+                }
+                .onFailure { onResult(null, it.message) }
+        }
+    }
+
+    /**
+     * Streams a download, reporting progress into [downloads] so the shell can observe it without
+     * the caller having to keep a callback alive while the list scrolls.
+     */
+    fun downloadFile(remoteFileId: String, onResult: (String?, String?) -> Unit) {
+        if (activeDownloads.containsKey(remoteFileId)) {
+            onResult(null, "already downloading")
+            return
+        }
+        val job = scope.launch {
+            runCatching {
+                client.downloadDocument(remoteFileId).collect { event ->
+                    when (event) {
+                        is TelegramDownloadEvent.Progress -> updateDownload(remoteFileId) {
+                            it.copy(
+                                transferredBytes = event.transferredBytes,
+                                totalBytes = event.totalBytes,
+                                state = DownloadState.DOWNLOADING
+                            )
+                        }
+                        is TelegramDownloadEvent.Completed -> updateDownload(remoteFileId) {
+                            it.copy(
+                                transferredBytes = event.sizeBytes,
+                                totalBytes = event.sizeBytes,
+                                state = DownloadState.COMPLETED,
+                                localPath = event.localPath
+                            )
+                        }
+                    }
+                }
+            }.onSuccess {
+                onResult(_downloads.value[remoteFileId]?.localPath, null)
+            }.onFailure { error ->
+                updateDownload(remoteFileId) { it.copy(state = DownloadState.FAILED) }
+                onResult(null, error.message)
+            }
+            activeDownloads.remove(remoteFileId)
+        }
+        activeDownloads[remoteFileId] = job
+    }
+
+    fun cancelDownload(remoteFileId: String) {
+        activeDownloads.remove(remoteFileId)?.cancel()
+        updateDownload(remoteFileId) { it.copy(state = DownloadState.CANCELLED) }
+    }
+
+    private val activeDownloads = mutableMapOf<String, Job>()
+
+    private fun updateDownload(remoteFileId: String, transform: (DownloadSnapshot) -> DownloadSnapshot) {
+        val current = _downloads.value[remoteFileId]
+            ?: DownloadSnapshot(remoteFileId, 0, 0, DownloadState.QUEUED, "")
+        _downloads.value = _downloads.value + (remoteFileId to transform(current))
+        publishDownloads()
+    }
+
+    // ---- helpers --------------------------------------------------------------------------
+
+    // Single overload on purpose: a second one taking `suspend () -> String` erases to the same
+    // JVM signature and makes every call site ambiguous. Callers whose block returns a value just
+    // let it drop; the result of these calls is the error, not a return value.
+    private fun unitCall(onResult: (String?) -> Unit, block: suspend () -> Unit) {
+        scope.launch {
+            runCatching { block() }
+                .onSuccess { onResult(null) }
+                .onFailure { onResult(it.message ?: it::class.simpleName) }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Snapshots
+//
+// Flattened on purpose. A Kotlin sealed class exports to Objective-C as a class hierarchy the
+// Swift side must downcast through, and `object` members export as singletons reached by a
+// generated `shared` property; both are easy to get subtly wrong and impossible to check without
+// an Apple toolchain. One data class plus one enum carries the same information, is exhaustively
+// switchable in Swift, and cannot fail to bridge.
+// ---------------------------------------------------------------------------------------------
+
+enum class AuthStatus {
+    UNINITIALIZED,
+    INITIALIZING,
+    WAITING_FOR_PHONE_NUMBER,
+    WAITING_FOR_CODE,
+    WAITING_FOR_QR_SCAN,
+    WAITING_FOR_EMAIL_ADDRESS,
+    WAITING_FOR_EMAIL_CODE,
+    WAITING_FOR_PASSWORD,
+    REGISTRATION_REQUIRED,
+    FAILED,
+    READY,
+    LOGGING_OUT,
+    CLOSED
+}
+
+/**
+ * The authentication state as the shell sees it.
+ *
+ * Only the field that belongs to [status] carries meaning; the rest are empty. Keeping them all
+ * present means the shell can switch once on [status] and read the field it needs, instead of
+ * downcasting to a subtype first.
+ */
+data class AuthSnapshot(
+    val status: AuthStatus,
+    val phoneNumber: String,
+    /** Lower-case delivery channel such as "sms" or "telegram_app"; display only. */
+    val channel: String,
+    val codeLength: Int,
+    val resendTimeoutSeconds: Int,
+    /** QR login URI, present only while [AuthStatus.WAITING_FOR_QR_SCAN]. */
+    val link: String,
+    /** Masked destination shown while waiting for an email code. */
+    val emailPattern: String,
+    /** Password hint from Telegram, or empty. */
+    val passwordHint: String,
+    /** Failure text, present only while [AuthStatus.FAILED]. */
+    val message: String
+) {
+    //
+    // Plain Boolean flags so the Swift shell never has to switch on a Kotlin enum:
+    // Kotlin enums export to Swift as classes, which Swift cannot exhaustively switch on
+    // and which therefore need an unreachable default branch at every call site.
+    //
+    val isReady: Boolean get() = status == AuthStatus.READY
+    val isWaitingForPhoneNumber: Boolean get() = status == AuthStatus.WAITING_FOR_PHONE_NUMBER
+    val isWaitingForCode: Boolean get() = status == AuthStatus.WAITING_FOR_CODE
+    val isWaitingForQrScan: Boolean get() = status == AuthStatus.WAITING_FOR_QR_SCAN
+    val isWaitingForEmailAddress: Boolean get() = status == AuthStatus.WAITING_FOR_EMAIL_ADDRESS
+    val isWaitingForEmailCode: Boolean get() = status == AuthStatus.WAITING_FOR_EMAIL_CODE
+    val isWaitingForPassword: Boolean get() = status == AuthStatus.WAITING_FOR_PASSWORD
+    val isRegistrationRequired: Boolean get() = status == AuthStatus.REGISTRATION_REQUIRED
+    val isFailed: Boolean get() = status == AuthStatus.FAILED
+    val isTerminating: Boolean get() = status == AuthStatus.LOGGING_OUT || status == AuthStatus.CLOSED
+
+    companion object {
+        fun of(status: AuthStatus): AuthSnapshot = AuthSnapshot(
+            status = status,
+            phoneNumber = "",
+            channel = "",
+            codeLength = 0,
+            resendTimeoutSeconds = 0,
+            link = "",
+            emailPattern = "",
+            passwordHint = "",
+            message = ""
+        )
+    }
+}
+
+enum class ConnectionSnapshot { WAITING_FOR_NETWORK, CONNECTING, UPDATING, READY }
+
+enum class DownloadState { QUEUED, DOWNLOADING, COMPLETED, FAILED, CANCELLED }
+
+data class UserSnapshot(
+    val id: Long,
+    val firstName: String,
+    val lastName: String,
+    val username: String,
+    val phoneNumber: String,
+    val isPremium: Boolean
+)
+
+data class DriveSnapshot(
+    val chatId: Long,
+    val title: String,
+    val documentCount: Int,
+    val photoPath: String
+)
+
+data class FileSnapshot(
+    val chatId: Long,
+    val messageId: Long,
+    val remoteFileId: String,
+    val fileName: String,
+    val mimeType: String,
+    val sizeBytes: Long,
+    val caption: String,
+    val dateSeconds: Int
+)
+
+data class FilePageSnapshot(
+    val files: List<FileSnapshot>,
+    /** 0 means the drive has been read to the end. */
+    val nextFromMessageId: Long
+)
+
+data class DownloadSnapshot(
+    val remoteFileId: String,
+    val transferredBytes: Long,
+    val totalBytes: Long,
+    val state: DownloadState,
+    val localPath: String
+) {
+    //
+    // Mirrors [state] for the same reason as the AuthSnapshot flags above: the Swift shell
+    // reads Booleans instead of comparing class instances produced from a Kotlin enum.
+    //
+    val isDownloading: Boolean get() = state == DownloadState.DOWNLOADING
+    val isCompleted: Boolean get() = state == DownloadState.COMPLETED
+    val isFailed: Boolean get() = state == DownloadState.FAILED
+
+    /** 0.0 until TDLib reports a total size; otherwise the completed fraction in 0.0..1.0. */
+    val fraction: Double
+        get() = if (totalBytes <= 0L) {
+            0.0
+        } else {
+            (transferredBytes.toDouble() / totalBytes.toDouble()).coerceAtMost(1.0)
+        }
+}
+
+private fun TelegramAuthState.toSnapshot(): AuthSnapshot = when (this) {
+    TelegramAuthState.Uninitialized -> AuthSnapshot.of(AuthStatus.UNINITIALIZED)
+    TelegramAuthState.Initializing -> AuthSnapshot.of(AuthStatus.INITIALIZING)
+    TelegramAuthState.WaitingForPhoneNumber -> AuthSnapshot.of(AuthStatus.WAITING_FOR_PHONE_NUMBER)
+    is TelegramAuthState.WaitingForCode -> AuthSnapshot.of(AuthStatus.WAITING_FOR_CODE).copy(
+        phoneNumber = phoneNumber,
+        channel = channel.name.lowercase(),
+        codeLength = codeLength ?: 0,
+        resendTimeoutSeconds = resendTimeoutSeconds
+    )
+    is TelegramAuthState.WaitingForQrScan -> AuthSnapshot.of(AuthStatus.WAITING_FOR_QR_SCAN)
+        .copy(link = link)
+    TelegramAuthState.WaitingForEmailAddress -> AuthSnapshot.of(AuthStatus.WAITING_FOR_EMAIL_ADDRESS)
+    is TelegramAuthState.WaitingForEmailCode -> AuthSnapshot.of(AuthStatus.WAITING_FOR_EMAIL_CODE)
+        .copy(emailPattern = emailPattern, codeLength = codeLength ?: 0)
+    is TelegramAuthState.WaitingForPassword -> AuthSnapshot.of(AuthStatus.WAITING_FOR_PASSWORD)
+        .copy(passwordHint = passwordHint.orEmpty())
+    TelegramAuthState.RegistrationRequired -> AuthSnapshot.of(AuthStatus.REGISTRATION_REQUIRED)
+    is TelegramAuthState.Failed -> AuthSnapshot.of(AuthStatus.FAILED).copy(message = message)
+    TelegramAuthState.Ready -> AuthSnapshot.of(AuthStatus.READY)
+    TelegramAuthState.LoggingOut -> AuthSnapshot.of(AuthStatus.LOGGING_OUT)
+    TelegramAuthState.Closed -> AuthSnapshot.of(AuthStatus.CLOSED)
+}
+
+private fun TelegramConnectionState.toSnapshot(): ConnectionSnapshot = when (this) {
+    TelegramConnectionState.WAITING_FOR_NETWORK -> ConnectionSnapshot.WAITING_FOR_NETWORK
+    TelegramConnectionState.CONNECTING -> ConnectionSnapshot.CONNECTING
+    TelegramConnectionState.UPDATING -> ConnectionSnapshot.UPDATING
+    TelegramConnectionState.READY -> ConnectionSnapshot.READY
+}
+
+private fun TelegramUser.toSnapshot() = UserSnapshot(
+    id = id,
+    firstName = firstName,
+    lastName = lastName,
+    username = username.orEmpty(),
+    phoneNumber = phoneNumber,
+    isPremium = isPremium
+)
+
+private fun StorageChannel.toSnapshot() = DriveSnapshot(
+    chatId = chatId,
+    title = title,
+    documentCount = documentCount,
+    photoPath = photoPath.orEmpty()
+)
+
+private fun RemoteDocument.toSnapshot() = FileSnapshot(
+    chatId = chatId,
+    messageId = messageId,
+    remoteFileId = remoteFileId,
+    fileName = fileName,
+    mimeType = mimeType,
+    sizeBytes = sizeBytes,
+    caption = caption,
+    dateSeconds = dateSeconds
+)
+
+
+//
+// Top-level factories. A Kotlin `companion object` member reaches Swift through the
+// generated companion wrapper, whose exact spelling differs between Kotlin releases;
+// a top-level function is exported as a stable `IosAppFacadeKt.` free function instead.
+//
+fun initialAuthSnapshot(): AuthSnapshot = AuthSnapshot.of(AuthStatus.UNINITIALIZED)
+
+fun initialConnectionSnapshot(): ConnectionSnapshot = ConnectionSnapshot.WAITING_FOR_NETWORK

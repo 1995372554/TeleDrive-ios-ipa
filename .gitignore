@@ -1,0 +1,34 @@
+.gradle
+build/
+.externalNativeBuild
+.kotlin/
+captures/
+
+# Xcode
+*.xcodeproj
+*.xcworkspace
+iosApp/build/
+DerivedData/
+*.xcuserstate
+
+# TDLib build output: 11 MB of archives and headers produced by
+# scripts/build-tdlib-ios.sh. Rebuilt on demand, never committed.
+native/tdjson/
+native/.work/
+native/openssl-*/
+
+# Gradle / Kotlin Native
+.local
+*.hprof
+
+# Credentials. Nothing here is ever needed to build, and this repository is
+# public, so these are blocked by name in case one is dropped in by accident.
+.env
+.env.*
+*.token
+*.pat
+gh-token*
+secrets*
+
+# README screenshots: 14 MB of PNGs that no build step needs.
+.github/screenshots/

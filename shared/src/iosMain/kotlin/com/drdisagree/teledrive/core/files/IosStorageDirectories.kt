@@ -1,0 +1,85 @@
+package com.drdisagree.teledrive.core.files
+
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
+
+/**
+ * The app's directory layout, resolved once at startup.
+ *
+ * The JVM layer addresses files through `java.io.File`; this type exists so the iOS layer never
+ * has to. Plain strings rather than okio: the only thing the engine needs is an absolute path to
+ * hand to TDLib and to the Keychain-adjacent stores, and keeping the type as `String` means this
+ * file has no dependency to resolve on any host.
+ *
+ * Everything below [root] is created up front, because iOS reports a missing container
+ * subdirectory as a write failure rather than creating it on demand.
+ */
+class IosStorageDirectories(
+    /** `NSDocumentDirectory`: user-visible content, survives a reinstall on the same device. */
+    val documents: String,
+    /** `NSLibraryDirectory`: app state, database and the TDLib working set. */
+    val library: String,
+    /** `NSCachesDirectory`: safe for the system to reclaim under storage pressure. */
+    val caches: String
+) {
+
+    /** Passed to TdJsonTelegramClient, which appends `tdlib-db` and `tdlib-files` itself. */
+    val root: String = join(library, "TeleDrive")
+
+    val databases: String = join(root, "databases")
+    val tdlibDatabase: String = join(root, "tdlib-db")
+    val tdlibFiles: String = join(root, "tdlib-files")
+    val thumbnails: String = join(caches, "thumbnails")
+    val debugLogs: String = join(root, "logs")
+    val datastore: String = join(root, "datastore")
+
+    /** Downloads land in Documents so they are reachable from the Files app. */
+    val downloads: String = join(documents, "TeleDrive")
+
+    /** Every directory the app expects to exist, in creation order. */
+    fun all(): List<String> = listOf(
+        root, databases, tdlibDatabase, tdlibFiles, thumbnails, debugLogs, datastore, downloads
+    )
+
+    private fun join(base: String, child: String): String =
+        if (base.endsWith("/")) base + child else "$base/$child"
+
+    companion object {
+        /**
+         * Resolves the three container roots the Swift host passes in.
+         *
+         * The paths arrive as plain strings from `NSSearchPathForDirectoriesInDomains` rather than
+         * being looked up here, so this class stays free of Foundation bindings and can be
+         * exercised anywhere.
+         */
+        fun fromContainerPaths(
+            documentsPath: String,
+            libraryPath: String,
+            cachesPath: String
+        ): IosStorageDirectories = IosStorageDirectories(
+            documents = documentsPath.trimEnd('/'),
+            library = libraryPath.trimEnd('/'),
+            caches = cachesPath.trimEnd('/')
+        )
+    }
+}
+
+/**
+ * Creates every directory, tolerating one that already exists.
+ *
+ * Takes the creation primitive as a parameter instead of calling a filesystem directly, so the
+ * caller decides which dispatcher and which API handle the work.
+ */
+suspend fun IosStorageDirectories.ensureCreated(createDirectory: suspend (String) -> Unit) {
+    for (directory in all()) {
+        createDirectory(directory)
+    }
+}
+
+/**
+ * The single place that decides which dispatcher filesystem work runs on.
+ *
+ * Kept as a named property instead of scattered `Dispatchers.IO` references so the iOS build has
+ * exactly one switch to flip if the Apple implementation needs a different queue.
+ */
+internal val ioDispatcher get() = Dispatchers.IO

@@ -1,0 +1,222 @@
+package com.drdisagree.teledrive.core.telegram.tdjson
+
+import com.drdisagree.teledrive.core.common.SafeLog
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
+
+/**
+ * Correlates TDLib requests with their responses and demultiplexes updates.
+ *
+ * TDLib answers a request by echoing the caller supplied `@extra` field. That is the only
+ * correlation mechanism available over the C interface, so every awaited request gets a unique
+ * token. Updates (objects without `@extra`) are handed to the registered listener.
+ */
+class TdJsonEngine(
+    private val transport: TdJsonTransport,
+    private val scope: CoroutineScope,
+    private val receiveTimeoutSeconds: Double = 1.0,
+) {
+
+    private val clientId: Int = transport.createClientId()
+
+    private val startedAt = TimeSource.Monotonic.markNow()
+
+    private val pending = LinkedHashMap<String, CompletableDeferred<TdJson>>()
+
+    private val pendingLock = Mutex()
+
+    private val sendLock = Mutex()
+
+    private val listenerLock = Mutex()
+
+    private var listener: (suspend (TdJson.Obj) -> Unit)? = null
+
+    private var counter = 0L
+
+    private var receiveJob: Job? = null
+
+    @Volatile
+    private var closed = false
+
+    @Volatile
+    private var lastSeenUpdateAt: Long = 0L
+
+    private val fatalErrors = Channel<Throwable>(capacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+
+    val extraPrefix: String = "td-${clientId}-"
+
+    /**
+     * The listener runs inside the receive loop, so it may suspend. A handler that blocks here
+     * would stall every update, which is why long work belongs on another dispatcher.
+     */
+    fun setListener(block: (suspend (TdJson.Obj) -> Unit)?) {
+        listener = block
+    }
+
+    fun start() {
+        if (receiveJob != null) return
+        receiveJob = scope.launch {
+            while (isActive && !closed) {
+                val raw = try {
+                    transport.receive(receiveTimeoutSeconds)
+                } catch (t: Throwable) {
+                    SafeLog.e(TAG, "td_receive failed", t)
+                    fatalErrors.trySend(t)
+                    null
+                }
+                if (raw != null) dispatch(raw)
+            }
+        }
+    }
+
+    private suspend fun dispatch(raw: String) {
+        val parsed = TdJsonParser.parseOrNull(raw) ?: run {
+            SafeLog.w(TAG, "Dropping malformed TDLib payload (${raw.length} chars)")
+            return
+        }
+        val obj = parsed as? TdJson.Obj ?: return
+        val extra = obj.stringOrNull("@extra")
+        if (extra != null) {
+            val deferred = pendingLock.withLock { pending.remove(extra) }
+            if (deferred != null) {
+                deferred.complete(obj)
+                return
+            }
+            // A response whose waiter already timed out. Nothing to do, but it is not an update.
+            SafeLog.d(TAG, "Late response for $extra")
+            return
+        }
+        val type = obj.typeName()
+        if (type == "updateAuthorizationState" || type == "updateConnectionState") {
+            lastSeenUpdateAt = monotonicMillis()
+        }
+        val target = listenerLock.withLock { listener }
+        if (target != null) {
+            try {
+                target(obj)
+            } catch (t: Throwable) {
+                SafeLog.e(TAG, "Update listener threw for type=$type", t)
+            }
+        } else {
+            SafeLog.d(TAG, "Update before listener attached: $type")
+        }
+    }
+
+    /**
+     * Sends [request] and waits for the matching response.
+     *
+     * @throws TdJsonException on timeout or when TDLib answers with an `@type: "error"` object and
+     * [allowError] is false. Callers that model errors themselves set [allowError].
+     */
+    suspend fun send(
+        request: TdRequestBuilder,
+        timeout: Duration = 30.seconds,
+        allowError: Boolean = false,
+    ): TdJson {
+        val extra = nextExtra()
+        val payload = withExtra(request, extra)
+        val deferred = CompletableDeferred<TdJson>()
+        pendingLock.withLock { pending[extra] = deferred }
+        return try {
+            sendLock.withLock { transport.send(clientId, payload) }
+            val response = withTimeoutOrNull(timeout) { deferred.await() }
+                ?: throw TdJsonException("Timed out after $timeout waiting for ${request.type}")
+            if (!allowError && response.typeName() == "error") {
+                throw response.toTelegramException()
+            }
+            response
+        } finally {
+            pendingLock.withLock { pending.remove(extra) }
+        }
+    }
+
+    /** Fire-and-forget variant used for updates that need no reply. */
+    suspend fun sendNoReply(request: TdRequestBuilder) {
+        val payload = withExtra(request, nextExtra())
+        sendLock.withLock { transport.send(clientId, payload) }
+    }
+
+    /** Executes a synchronous, client independent request (version, log configuration, ...). */
+    fun execute(request: TdRequestBuilder): TdJson? {
+        val raw = transport.execute(request.build()) ?: return null
+        return TdJsonParser.parseOrNull(raw)
+    }
+
+    /**
+     * Closes the TDLib instance that belongs to this engine.
+     *
+     * TDLib destroys an instance as soon as `close` is acknowledged, so this must run before the
+     * process exits or the database may be left in a half-written state.
+     */
+    suspend fun close(timeout: Duration = 10.seconds) {
+        if (closed) return
+        // The close acknowledgement arrives through the receive loop, so the loop has to stay
+        // alive until the request completes. Setting `closed` first would stop the loop before
+        // the reply could ever be delivered, leaving TDLib with a half-written database.
+        val job = receiveJob
+        try {
+            send(TdRequestBuilder("close"), timeout = timeout, allowError = true)
+        } catch (t: Throwable) {
+            SafeLog.w(TAG, "close request failed", t)
+        } finally {
+            closed = true
+        }
+        receiveJob = null
+        job?.cancel()
+        pendingLock.withLock {
+            pending.values.forEach { d -> d.cancel() }
+            pending.clear()
+        }
+    }
+
+    fun millisSinceLastUpdate(): Long = monotonicMillis() - lastSeenUpdateAt
+
+    private fun nextExtra(): String = extraPrefix + (++counter)
+
+    private fun withExtra(request: TdRequestBuilder, extra: String): String {
+        val base = TdJsonParser.parse(request.build()) as TdJson.Obj
+        val merged = LinkedHashMap<String, TdJson>(base.fields.size + 1)
+        merged.putAll(base.fields)
+        merged["@extra"] = TdJson.Str(extra)
+        return TdJsonWriter.write(TdJson.Obj(merged))
+    }
+
+    /**
+     * Monotonic milliseconds since construction. A fresh `markNow()` on every call would always
+     * measure zero and silently break every staleness check built on top of it.
+     */
+    private fun monotonicMillis(): Long = startedAt.elapsedNow().inWholeMilliseconds
+
+    private companion object {
+        const val TAG = "TdJsonEngine"
+    }
+}
+
+/** Converts a TDLib `error` object into the shared [com.drdisagree.teledrive.core.telegram.TelegramException]. */
+fun TdJson.toTelegramException(): com.drdisagree.teledrive.core.telegram.TelegramException {
+    val code = intOrNull("code") ?: 0
+    val message = stringOrNull("message") ?: "Unknown TDLib error"
+    return com.drdisagree.teledrive.core.telegram.TelegramException.from(code, message)
+}
+
+/** Starts a supervised scope for a single TDLib engine. */
+fun tdjsonScope(): CoroutineScope = CoroutineScope(SupervisorJob())
+
+/** Cancels a scope created by [tdjsonScope]. */
+fun CoroutineScope.dispose() {
+    cancel()
+}
