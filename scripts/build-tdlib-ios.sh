@@ -38,13 +38,8 @@ if [ ! -d "$TD/.git" ]; then
   git clone --depth 1 --branch "v$TDLIB_VERSION" https://github.com/tdlib/td.git "$TD"
 fi
 
-# The bundled toolchain still passes -fembed-bitcode for device builds, but Apple removed bitcode
-# in Xcode 16 and clang no longer accepts the flag. Strip it before configuring; the toolchain is
-# regenerated on every clean clone, so this has to run each time.
-#
-# The flag sits inside the quoted value `set (BITCODE "-fembed-bitcode")`, so the pattern must not
-# include a leading space -- matching on " -fembed-bitcode" silently changes nothing.
-sed -i '' 's/-fembed-bitcode//g' "$TD/CMake/iOS.cmake"
+# The bundled CMake/iOS.cmake is not used by the device build (see step 4), so its
+# -fembed-bitcode flag never reaches clang. Bitcode was removed in Xcode 16 anyway.
 
 
 # ---------------------------------------------------------------------------------------------
@@ -127,12 +122,21 @@ rm -rf "$BUILD" "$INSTALL"
 mkdir -p "$BUILD" "$INSTALL"
 (
   cd "$BUILD"
+  # CMake's own iOS support rather than $TD/CMake/iOS.cmake. That toolchain file is from
+  # 2018: it hardcodes CMAKE_C_COMPILER=/usr/bin/gcc, sets CMAKE_AR/CMAKE_RANLIB with
+  # FORCE, and derives CMAKE_OSX_ARCHITECTURES from IOS_ARCH. Under CMake 4 with the
+  # Xcode 26 SDK the compiler probe never completes, which surfaced as
+  #   CMake Error: CMAKE_MAKE_PROGRAM is not set
+  #   CMake Error: CMAKE_C_COMPILER not set, after EnableLanguage
+  # CMAKE_SYSTEM_NAME=iOS (CMake >= 3.14) does the same job with no hardcoded paths.
+  # No CMAKE_FIND_ROOT_PATH here: it is for cross-compilation sysroots, not Apple
+  # SDKs. CMAKE_OSX_SYSROOT is the right knob, and cmake passes -isysroot itself.
   cmake -DCMAKE_POLICY_VERSION_MINIMUM=3.5 "$TD" \
     -DCMAKE_BUILD_TYPE=Release \
-    -DCMAKE_TOOLCHAIN_FILE="$TD/CMake/iOS.cmake" \
-    -DIOS_PLATFORM="$IOS_PLATFORM" \
-    -DIOS_ARCH="$ARCH" \
-    -DIOS_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" \
+    -DCMAKE_SYSTEM_NAME=iOS \
+    -DCMAKE_OSX_ARCHITECTURES="$ARCH" \
+    -DCMAKE_OSX_SYSROOT=iphoneos \
+    -DCMAKE_OSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET" \
     -DTD_ENABLE_LTO=OFF \
     -DCMAKE_INSTALL_PREFIX="$INSTALL" \
     -DOPENSSL_FOUND=1 \
