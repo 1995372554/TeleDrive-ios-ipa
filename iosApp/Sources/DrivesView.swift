@@ -70,6 +70,7 @@ struct FilesView: View {
     @State private var files: [FileSnapshot] = []
     @State private var nextFrom: Int64 = 0
     @State private var loading = false
+    @State private var showingImporter = false
 
     var body: some View {
         List {
@@ -83,8 +84,44 @@ struct FilesView: View {
             }
         }
         .navigationTitle(drive.title)
+        .toolbar {
+            ToolbarItem(placement: .primaryAction) {
+                Button {
+                    showingImporter = true
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .disabled(model.uploadInProgress)
+            }
+        }
+        .overlay {
+            if model.uploadInProgress {
+                ProgressView("Uploading…")
+            }
+        }
+        .fileImporter(
+            isPresented: $showingImporter,
+            allowedContentTypes: [.data],
+            allowsMultipleSelection: false
+        ) { result in
+            guard case .success(let urls) = result, let url = urls.first else { return }
+            let gotAccess = url.startAccessingSecurityScopedResource()
+            defer { if gotAccess { url.stopAccessingSecurityScopedResource() } }
+            model.upload(url, to: drive) { [weak model] _ in
+                // Refresh the first page so the new file appears without a manual pull.
+                DispatchQueue.main.async {
+                    model?.reloadFirstPage = true
+                }
+            }
+        }
         .refreshable { reload() }
-        .task { if files.isEmpty { reload() } }
+        .task {
+            if files.isEmpty { reload() }
+            if model.reloadFirstPage {
+                model.reloadFirstPage = false
+                reload()
+            }
+        }
         .overlay {
             if files.isEmpty && !loading {
                 ContentUnavailableViewCompat(

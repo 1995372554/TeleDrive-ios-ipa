@@ -30,11 +30,42 @@ final class AppModel: ObservableObject {
     @Published var downloads: [DownloadSnapshot] = []
     @Published var lastError: String?
     @Published var lastSavedPath: String?
+    /// Chat ids of the user's storage drives. TDLib keeps no notion of "my storage chats",
+    /// so the shell owns the list, persists it, and hands it back on refresh.
+    @Published var driveIds: [Int64] = []
+    /// Set while an upload is in flight; DrivesView shows the state instead of a silent gap.
+    @Published var uploadInProgress = false
+    /// FilesView consumes this to reload its first page after an upload lands.
+    @Published var reloadFirstPage = false
 
     private var facade: IosAppFacade?
     /// Held so the observer outlives the call that registered it and cannot be deallocated
     /// while Kotlin still holds a reference to it.
     private var observer: Observer?
+    private var driveStoreURL: URL? {
+        FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)
+            .first?
+            .appendingPathComponent("drives.json")
+    }
+
+    private func loadDriveIds() -> [Int64] {
+        guard let url = driveStoreURL,
+              let data = try? Data(contentsOf: url),
+              let list = try? JSONDecoder().decode([Int64].self, from: data) else {
+            return []
+        }
+        return list
+    }
+
+    private func saveDriveIds() {
+        guard let url = driveStoreURL else { return }
+        do {
+            let data = try JSONEncoder().encode(driveIds)
+            try data.write(to: url, options: .atomic)
+        } catch {
+            lastError = error.localizedDescription
+        }
+    }
 
     func start() {
         guard facade == nil else { return }
@@ -68,6 +99,14 @@ final class AppModel: ObservableObject {
             facade.start()
             self.observer = observer
             self.facade = facade
+
+            // Drives exist only as ids across launches. Restoring them here is what keeps the
+            // list from coming back empty after a restart.
+            let restored = loadDriveIds()
+            driveIds = restored
+            if !restored.isEmpty {
+                refreshDrives()
+            }
         } catch {
             lastError = error.localizedDescription
         }
@@ -114,7 +153,8 @@ final class AppModel: ObservableObject {
     // ---- drives and files -----------------------------------------------------------------
 
     func refreshDrives() {
-        facade?.refreshDrives(onResult: { [weak self] message in
+        let chatIds = driveIds
+        facade?.refreshDrives(chatIds: chatIds, onResult: { [weak self] message in
             if let message { self?.lastError = message }
         })
     }
@@ -127,11 +167,55 @@ final class AppModel: ObservableObject {
     }
 
     func createDrive(_ label: String, done: @escaping (String?) -> Void) {
-        facade?.createDrive(label: label, onResult: { _, message in done(message) })
+        facade?.createDrive(label: label, onResult: { [weak self] drive, message in
+            if let drive {
+                self?.driveIds.append(drive.chatId)
+                self?.saveDriveIds()
+            }
+            done(message)
+        })
     }
 
     func deleteDrive(_ chatId: Int64, done: @escaping (String?) -> Void) {
-        facade?.deleteDrive(chatId: chatId, onResult: done)
+        facade?.deleteDrive(chatId: chatId, onResult: { [weak self] message in
+            if message == nil {
+                self?.driveIds.removeAll { $0 == chatId }
+                self?.saveDriveIds()
+            }
+            done(message)
+        })
+    }
+
+    /// Uploads one local file into a drive. The file must already be readable in this
+    /// process (the file importer hands over a security-scoped URL; copy it into tmp first).
+    func upload(_ sourceURL: URL, to drive: DriveSnapshot, done: @escaping (String?) -> Void) {
+        let copyURL = FileManager.default.temporaryDirectory
+            .appendingPathComponent(sourceURL.lastPathComponent)
+        do {
+            try? FileManager.default.removeItem(at: copyURL)
+            try FileManager.default.copyItem(at: sourceURL, to: copyURL)
+        } catch {
+            done(error.localizedDescription)
+            return
+        }
+        uploadInProgress = true
+        facade?.uploadFile(
+            localPath: copyURL.path,
+            fileName: sourceURL.lastPathComponent,
+            chatId: drive.chatId,
+            onResult: { [weak self] message in
+                DispatchQueue.main.async {
+                    self?.uploadInProgress = false
+                    if let message {
+                        self?.lastError = message
+                    } else {
+                        // The new message exists server-side; reload the first page so it shows.
+                        self?.refreshDrives()
+                    }
+                    done(message)
+                }
+            }
+        )
     }
 
     func download(_ file: FileSnapshot) {

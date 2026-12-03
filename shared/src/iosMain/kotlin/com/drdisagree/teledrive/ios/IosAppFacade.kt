@@ -13,7 +13,6 @@ import com.drdisagree.teledrive.core.telegram.TelegramCredentials
 import com.drdisagree.teledrive.core.telegram.TelegramDownloadEvent
 import com.drdisagree.teledrive.core.telegram.TelegramUser
 import com.drdisagree.teledrive.core.telegram.tdjson.CInteropTdJsonTransport
-import com.drdisagree.teledrive.core.telegram.tdjson.TdJsonEngine
 import com.drdisagree.teledrive.core.telegram.tdjson.TdJsonTelegramClient
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineExceptionHandler
@@ -81,7 +80,6 @@ class IosAppFacade(
         }
     }
 
-    private val engine = TdJsonEngine(transport, scope)
 
     private val databaseKeyProvider = RootKeyTdlibDatabaseKeyProvider(rootKey.bytes)
 
@@ -100,7 +98,7 @@ class IosAppFacade(
      */
     val rootKeyBase64ToPersist: String? = if (rootKey.wasRecreated) rootKey.base64 else null
 
-    private val client: TelegramClient = TdJsonTelegramClient(
+    private val client: TdJsonTelegramClient = TdJsonTelegramClient(
         transport = transport,
         scope = scope,
         databaseKey = databaseKeyProvider.databaseKey(),
@@ -194,13 +192,13 @@ class IosAppFacade(
     // ---- lifecycle ------------------------------------------------------------------------
 
     fun start() {
-        engine.start()
+        client.engine.start()
     }
 
     /** Stops TDLib cleanly; the engine drains its receive loop so the session database closes. */
     fun shutdown(onDone: () -> Unit) {
         scope.launch {
-            runCatching { engine.close() }
+            runCatching { client.engine.close() }
             onDone()
         }
     }
@@ -266,6 +264,19 @@ class IosAppFacade(
     }
 
     // ---- drives ---------------------------------------------------------------------------
+
+    /**
+     * Refreshes drives from a persisted chat-id list. TDLib keeps no notion of "my storage
+     * chats", so the shell owns that list and hands it back here.
+     */
+    fun refreshDrives(chatIds: List<Long>, onResult: (String?) -> Unit) {
+        scope.launch {
+            val result = runCatching { client.listStorageChannels(chatIds) }
+            result.getOrNull()?.let { list -> publishDrives(list.map { it.toSnapshot() }) }
+            val message = result.exceptionOrNull()?.message
+            deliver { onResult(message) }
+        }
+    }
 
     fun refreshDrives(onResult: (String?) -> Unit) {
         scope.launch {
@@ -364,6 +375,15 @@ class IosAppFacade(
         }
         activeDownloads[remoteFileId] = job
     }
+
+    /**
+     * Uploads one local file into a drive chat. Progress is not bridged: the shell refreshes the
+     * list once this completes, which matches how the upstream app behaves after a send.
+     */
+    fun uploadFile(localPath: String, fileName: String, chatId: Long, onResult: (String?) -> Unit) =
+        unitCall(onResult) {
+            client.uploadDocument(chatId, localPath, fileName, "application/octet-stream", "").collect { }
+        }
 
     fun cancelDownload(remoteFileId: String) {
         activeDownloads.remove(remoteFileId)?.cancel()

@@ -52,7 +52,12 @@ class TdJsonTelegramClient(
     private val readFile: (String) -> ByteArray?,
 ) : TelegramClient {
 
-    private val engine = TdJsonEngine(transport, scope)
+    /**
+     * The single engine instance behind this client. The facade starts and stops THIS engine -
+     * constructing a second one over the same transport would let two receive loops race for
+     * td_receive, randomly swallowing updates into an engine nobody listens to.
+     */
+    val engine: TdJsonEngine = TdJsonEngine(transport, scope)
 
     private val _authState = MutableStateFlow<TelegramAuthState>(TelegramAuthState.Uninitialized)
     override val authState: StateFlow<TelegramAuthState> = _authState.asStateFlow()
@@ -481,7 +486,7 @@ class TdJsonTelegramClient(
         val next = messages.lastOrNull()?.longOrNull("id") ?: 0L
         return RemoteDocumentPage(
             documents = documents,
-            nextFromMessageId = if (documents.size < limit) 0L else next,
+            nextFromMessageId = if (messages.size < limit) 0L else next,
         )
     }
 
