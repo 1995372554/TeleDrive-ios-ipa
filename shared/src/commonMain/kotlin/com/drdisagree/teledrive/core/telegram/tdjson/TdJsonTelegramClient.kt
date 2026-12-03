@@ -131,7 +131,6 @@ class TdJsonTelegramClient(
             builder.str("application_version", clientVersion)
             builder.bool("enable_storage_optimizer", true)
             builder.bool("ignore_file_names", false)
-            builder.raw("database_encryption_key", TdJson.Str(databaseKey.base64Encode()))
         }
         // The response is logged, not dropped: with allowError the error object comes back as a
         // value, and a silent swallow here is exactly how a stuck "Initializing" with no message
@@ -143,6 +142,26 @@ class TdJsonTelegramClient(
             allowError = true,
         )
         SafeLog.d(TAG, "setTdlibParameters -> " + response.typeName() + " " + response.toString().take(300))
+    }
+
+    /**
+     * Answers authorizationStateWaitEncryptionKey, which is how TDLib releases before 1.8.6
+     * hand over the database key. The v1.8.0 schema confirms the split: setTdlibParameters has
+     * no encryption-key field of its own and the next state waits for checkDatabaseEncryptionKey.
+     * The guard makes re-entry harmless - a replayed state must not resend the key.
+     */
+    private var databaseKeyChecked = false
+
+    private suspend fun sendDatabaseEncryptionKey() {
+        if (databaseKeyChecked) return
+        databaseKeyChecked = true
+        val response = engine.send(
+            TdRequestBuilder("checkDatabaseEncryptionKey")
+                .raw("encryption_key", TdJson.Str(databaseKey.base64Encode())),
+            timeout = 60.seconds,
+            allowError = true,
+        )
+        SafeLog.d(TAG, "checkDatabaseEncryptionKey -> " + response.typeName() + " " + response.toString().take(300))
     }
 
     // ---------------------------------------------------------------------------------------
@@ -173,6 +192,11 @@ class TdJsonTelegramClient(
         val next = when (val type = state.typeName()) {
             "authorizationStateWaitTdlibParameters" -> {
                 sendTdlibParameters()
+                TelegramAuthState.Initializing
+            }
+
+            "authorizationStateWaitEncryptionKey" -> {
+                sendDatabaseEncryptionKey()
                 TelegramAuthState.Initializing
             }
 
