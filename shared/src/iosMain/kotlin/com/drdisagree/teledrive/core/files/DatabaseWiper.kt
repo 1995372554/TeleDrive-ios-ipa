@@ -1,12 +1,9 @@
 package com.drdisagree.teledrive.core.files
 
-import kotlinx.cinterop.alloc
-import kotlinx.cinterop.allocPointerTo
+import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.memScoped
 import kotlinx.cinterop.pointed
-import kotlinx.cinterop.ptr
 import kotlinx.cinterop.toKString
-import kotlinx.cinterop.value
 import platform.posix.DT_DIR
 import platform.posix.closedir
 import platform.posix.opendir
@@ -26,17 +23,18 @@ import platform.posix.rmdir
 object DatabaseWiper {
 
     /** Deletes [path] and everything below it. Missing paths succeed silently. */
+    @OptIn(ExperimentalForeignApi::class)
     fun wipe(path: String) {
         memScoped {
             val dir = opendir(path) ?: return
             try {
-                val entry = allocPointerTo<platform.posix.dirent>()
                 while (true) {
                     val item = readdir(dir) ?: break
                     val name = item.pointed.d_name.toKString()
                     if (name == "." || name == "..") continue
                     val child = if (path.endsWith("/")) path + name else "$path/$name"
-                    if (item.pointed.d_type == DT_DIR) {
+                    // d_type is UByte; DT_DIR is the only directory encoding readdir emits.
+                    if (item.pointed.d_type.toInt() == DT_DIR) {
                         wipe(child)
                     } else {
                         remove(child)
