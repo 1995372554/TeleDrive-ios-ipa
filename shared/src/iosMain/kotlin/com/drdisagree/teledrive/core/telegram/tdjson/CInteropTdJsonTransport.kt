@@ -3,6 +3,8 @@ package com.drdisagree.teledrive.core.telegram.tdjson
 import com.drdisagree.teledrive.core.telegram.tdjson.cinterop.td_create_client_id
 import com.drdisagree.teledrive.core.telegram.tdjson.cinterop.td_execute
 import com.drdisagree.teledrive.core.telegram.tdjson.cinterop.td_receive
+import com.drdisagree.teledrive.core.telegram.tdjson.cinterop.td_set_log_fatal_error_callback
+import com.drdisagree.teledrive.core.telegram.tdjson.cinterop.td_set_log_message_callback
 import com.drdisagree.teledrive.core.telegram.tdjson.cinterop.td_send
 import kotlinx.cinterop.ByteVar
 import kotlinx.cinterop.CPointer
@@ -41,4 +43,22 @@ class CInteropTdJsonTransport : TdJsonTransport {
     }
 
     override fun execute(request: String): String? = td_execute(request)?.toKString()
+
+    /**
+     * Routes TDLib's log and fatal errors to [sink].
+     *
+     * TDLib's default handlers print to stdout and then abort on a fatal error. On a device both
+     * are invisible, so an unwritable database directory would look like the app simply vanishing
+     * on tap. Installing these leaves a trail before the abort happens.
+     */
+    fun installLogHandler(level: Int = LOG_LEVEL_ERROR, sink: (String) -> Unit) {
+        td_set_log_message_callback(level) { _, message -> message?.toKString()?.let(sink) }
+        td_set_log_fatal_error_callback { message -> message?.toKString()?.let(sink) }
+    }
+
+    companion object {
+        // td_log.h verbosity levels. Only errors by default: the warning level is noisy enough to
+        // cost real time on launch, and nothing below it helps diagnose a crash.
+        const val LOG_LEVEL_ERROR: Int = 1
+    }
 }

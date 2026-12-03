@@ -46,6 +46,10 @@ final class AppModel: ObservableObject {
                 caches: container.caches
             )
 
+            // Must run before the facade starts. TDLib aborts the whole process when its
+            // database directory is missing, instead of creating it or reporting an error.
+            try ContainerPaths.createDirectories(directories.all())
+
             // The facade mints a key when the stored one is absent or unreadable, and reports the
             // new text back so it can be persisted here. Until that write lands, a relaunch would
             // start another session database - the same mismatch upstream deletes the old one for.

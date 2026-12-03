@@ -16,6 +16,19 @@ struct ContainerPaths {
             let value = try fm.url(for: directory, in: .userDomainMask, appropriateFor: nil, create: true)
             return value.path
         }
+
+    /// Creates every directory the Kotlin side expects.
+    ///
+    /// TDLib treats an unwritable `database_directory` as fatal and aborts the process rather
+    /// than reporting it, so the tree has to exist before the first `setTdlibParameters`. Done
+    /// here with FileManager instead of in Kotlin: Foundation already guarantees this call, and
+    /// a Kotlin/Native file binding would be another signature nothing can compile on Windows.
+    static func createDirectories(_ paths: [String]) throws {
+        let fm = FileManager.default
+        for path in paths {
+            try fm.createDirectory(atPath: path, withIntermediateDirectories: true)
+        }
+    }
         return ContainerPaths(
             documents: try url(.documentDirectory),
             library: try url(.applicationSupportDirectory),

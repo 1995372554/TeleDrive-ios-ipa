@@ -56,6 +56,8 @@ class TdJsonEngine(
 
     private var receiveJob: Job? = null
 
+    private var updateJob: Job? = null
+
     @Volatile
     private var closed = false
 
@@ -63,6 +65,14 @@ class TdJsonEngine(
     private var lastSeenUpdateAt: Long = 0L
 
     private val fatalErrors = Channel<Throwable>(capacity = 1, onBufferOverflow = BufferOverflow.DROP_OLDEST)
+
+    /**
+     * Updates are handed to this queue and processed on a coroutine of their own. The listener
+     * issues TDLib requests of its own (setTdlibParameters on the first authorization state),
+     * and those wait for responses that only the receive loop can deliver. Running the listener
+     * on the loop therefore deadlocked it against itself until the request timed out.
+     */
+    private val updateQueue = Channel<TdJson.Obj>(capacity = Channel.UNLIMITED)
 
     val extraPrefix: String = "td-${clientId}-"
 
@@ -96,6 +106,7 @@ class TdJsonEngine(
 
     fun start() {
         if (receiveJob != null) return
+        updateJob = scope.launch { processUpdates() }
         receiveJob = scope.launch {
             while (isActive && !closed) {
                 val raw = try {
@@ -106,6 +117,26 @@ class TdJsonEngine(
                     null
                 }
                 if (raw != null) dispatch(raw)
+            }
+        }
+    }
+
+    /**
+     * Drains [updateQueue] so the receive loop stays free to deliver the responses that
+     * listener code is waiting for.
+     */
+    private suspend fun processUpdates() {
+        for (update in updateQueue) {
+            val type = update.typeName()
+            val target = listenerLock.withLock { listener }
+            if (target == null) {
+                keepForReplay(update, type)
+                continue
+            }
+            try {
+                target(update)
+            } catch (t: Throwable) {
+                SafeLog.e(TAG, "Update listener threw for type=" + type, t)
             }
         }
     }
@@ -131,16 +162,8 @@ class TdJsonEngine(
         if (type == "updateAuthorizationState" || type == "updateConnectionState") {
             lastSeenUpdateAt = monotonicMillis()
         }
-        val target = listenerLock.withLock { listener }
-        if (target != null) {
-            try {
-                target(obj)
-            } catch (t: Throwable) {
-                SafeLog.e(TAG, "Update listener threw for type=" + type, t)
-            }
-        } else {
-            keepForReplay(obj, type)
-        }
+        // Never run the listener here: see updateQueue.
+        updateQueue.trySend(obj)
     }
 
     /**
@@ -204,6 +227,9 @@ class TdJsonEngine(
         }
         receiveJob = null
         job?.cancel()
+        updateJob?.cancel()
+        updateJob = null
+        updateQueue.close()
         pendingLock.withLock {
             pending.values.forEach { d -> d.cancel() }
             pending.clear()

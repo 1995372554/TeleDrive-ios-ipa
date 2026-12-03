@@ -1,5 +1,6 @@
 package com.drdisagree.teledrive.ios
 
+import com.drdisagree.teledrive.core.common.SafeLog
 import com.drdisagree.teledrive.core.crypto.RootKeyCredentialCipher
 import com.drdisagree.teledrive.core.crypto.RootKeyTdlibDatabaseKeyProvider
 import com.drdisagree.teledrive.core.files.IosStorageDirectories
@@ -15,6 +16,7 @@ import com.drdisagree.teledrive.core.telegram.tdjson.CInteropTdJsonTransport
 import com.drdisagree.teledrive.core.telegram.tdjson.TdJsonEngine
 import com.drdisagree.teledrive.core.telegram.tdjson.TdJsonTelegramClient
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
@@ -51,14 +53,33 @@ class IosAppFacade(
     // signature nobody could verify without Xcode. arc4random_buf is the kernel generator on
     // Darwin, so keeping it in Kotlin removes the bridge and removes a silent way to ship weak
     // nonces. See Arc4RandomSource for why that matters to ChaCha20.
+    private companion object {
+        const val TAG: String = "IosAppFacade"
+    }
+
     private val secureRandom: SecureRandomSource = Arc4RandomSource
 
     private val rootKey: RootKeyMaterial =
         RootKeyMaterial.resolve(rootKeyBase64) { size -> secureRandom.nextBytes(size) }
 
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    /**
+     * An uncaught exception inside a coroutine does not just log on Kotlin/Native: it reaches the
+     * default handler, which terminates the process. Every failure the shell can recover from is
+     * already reported through an `onResult`, so nothing should ever escape to that default.
+     */
+    private val scope = CoroutineScope(
+        SupervisorJob() + Dispatchers.IO + CoroutineExceptionHandler { _, throwable ->
+            SafeLog.e(TAG, "Uncaught coroutine failure", throwable)
+        }
+    )
 
-    private val transport = CInteropTdJsonTransport()
+    private val transport = CInteropTdJsonTransport().also { transport ->
+        // Before createClientId: TDLib's default handler prints to stdout and aborts the process
+        // on a fatal error, and on a device neither is observable.
+        transport.installLogHandler(CInteropTdJsonTransport.LOG_LEVEL_ERROR) { message ->
+            SafeLog.w(TAG, "tdlib: " + message)
+        }
+    }
 
     private val engine = TdJsonEngine(transport, scope)
 
@@ -129,6 +150,17 @@ class IosAppFacade(
         scope.launch(Dispatchers.Main) { block(target) }
     }
 
+    /**
+     * Hands a result to the shell on the main queue.
+     *
+     * The shell's completions write SwiftUI state, and SwiftUI rejects that from any other thread.
+     * Every coroutine here runs on [Dispatchers.IO], so without this hop a tap that completes
+     * normally would still take the UI down.
+     */
+    private fun deliver(block: () -> Unit) {
+        scope.launch(Dispatchers.Main) { block() }
+    }
+
     private fun publishDrives(list: List<DriveSnapshot>) {
         _drives.value = list
         dispatch { it.onDrivesChanged(list) }
@@ -140,6 +172,11 @@ class IosAppFacade(
     }
 
     init {
+        // Crash diagnosis depends on this: TDLib's fatal handler aborts the process, so whatever
+        // preceded the crash has to already be on disk. Swift created the logs directory before
+        // this class was constructed, so the append target exists.
+        SafeLog.sink = IosFileLogSink(directories.debugLogs + "/teledrive.log")
+
         scope.launch {
             client.authState.collect {
                 _auth.value = it.toSnapshot()
@@ -172,11 +209,11 @@ class IosAppFacade(
 
     fun submitCredentials(apiId: Int, apiHash: String, onResult: (String?) -> Unit) {
         scope.launch {
-            onResult(
-                runCatching { client.start(TelegramCredentials(apiId = apiId, apiHash = apiHash)) }
-                    .exceptionOrNull()
-                    ?.message
-            )
+            val failure = runCatching {
+                client.start(TelegramCredentials(apiId = apiId, apiHash = apiHash))
+            }.exceptionOrNull()
+            val message = failure?.let { it.message ?: it::class.simpleName }
+            deliver { onResult(message) }
         }
     }
 
@@ -221,9 +258,10 @@ class IosAppFacade(
 
     fun currentUser(onResult: (UserSnapshot?, String?) -> Unit) {
         scope.launch {
-            runCatching { client.getCurrentUser() }
-                .onSuccess { onResult(it.toSnapshot(), null) }
-                .onFailure { onResult(null, it.message) }
+            val result = runCatching { client.getCurrentUser() }
+            val user = result.getOrNull()?.toSnapshot()
+            val message = result.exceptionOrNull()?.message
+            deliver { onResult(user, message) }
         }
     }
 
@@ -231,23 +269,21 @@ class IosAppFacade(
 
     fun refreshDrives(onResult: (String?) -> Unit) {
         scope.launch {
-            runCatching { client.listStorageChannels() }
-                .onSuccess { list ->
-                    publishDrives(list.map { it.toSnapshot() })
-                    onResult(null)
-                }
-                .onFailure { onResult(it.message) }
+            val result = runCatching { client.listStorageChannels() }
+            result.getOrNull()?.let { list -> publishDrives(list.map { it.toSnapshot() }) }
+            val message = result.exceptionOrNull()?.message
+            deliver { onResult(message) }
         }
     }
 
     fun createDrive(label: String, onResult: (DriveSnapshot?, String?) -> Unit) {
         scope.launch {
-            runCatching { client.createStorageChannel(label) }
-                .onSuccess { channel ->
-                    publishDrives(_drives.value + channel.toSnapshot())
-                    onResult(channel.toSnapshot(), null)
-                }
-                .onFailure { onResult(null, it.message) }
+            val result = runCatching { client.createStorageChannel(label) }
+            val channel = result.getOrNull()
+            if (channel != null) publishDrives(_drives.value + channel.toSnapshot())
+            val snapshot = channel?.toSnapshot()
+            val message = result.exceptionOrNull()?.message
+            deliver { onResult(snapshot, message) }
         }
     }
 
@@ -256,12 +292,12 @@ class IosAppFacade(
 
     fun deleteDrive(chatId: Long, onResult: (String?) -> Unit) {
         scope.launch {
-            runCatching { client.deleteStorageChannel(chatId) }
-                .onSuccess {
-                    publishDrives(_drives.value.filterNot { it.chatId == chatId })
-                    onResult(null)
-                }
-                .onFailure { onResult(it.message) }
+            val result = runCatching { client.deleteStorageChannel(chatId) }
+            if (result.isSuccess) {
+                publishDrives(_drives.value.filterNot { it.chatId == chatId })
+            }
+            val message = result.exceptionOrNull()?.message
+            deliver { onResult(message) }
         }
     }
 
@@ -277,14 +313,12 @@ class IosAppFacade(
         onResult: (FilePageSnapshot?, String?) -> Unit
     ) {
         scope.launch {
-            runCatching { client.fetchDocuments(chatId, fromMessageId, limit) }
-                .onSuccess { page ->
-                    onResult(
-                        FilePageSnapshot(page.documents.map { it.toSnapshot() }, page.nextFromMessageId),
-                        null
-                    )
-                }
-                .onFailure { onResult(null, it.message) }
+            val result = runCatching { client.fetchDocuments(chatId, fromMessageId, limit) }
+            val page = result.getOrNull()?.let {
+                FilePageSnapshot(it.documents.map { document -> document.toSnapshot() }, it.nextFromMessageId)
+            }
+            val message = result.exceptionOrNull()?.message
+            deliver { onResult(page, message) }
         }
     }
 
@@ -294,7 +328,7 @@ class IosAppFacade(
      */
     fun downloadFile(remoteFileId: String, onResult: (String?, String?) -> Unit) {
         if (activeDownloads.containsKey(remoteFileId)) {
-            onResult(null, "already downloading")
+            deliver { onResult(null, "already downloading") }
             return
         }
         val job = scope.launch {
@@ -319,10 +353,12 @@ class IosAppFacade(
                     }
                 }
             }.onSuccess {
-                onResult(_downloads.value[remoteFileId]?.localPath, null)
+                val path = _downloads.value[remoteFileId]?.localPath
+                deliver { onResult(path, null) }
             }.onFailure { error ->
                 updateDownload(remoteFileId) { it.copy(state = DownloadState.FAILED) }
-                onResult(null, error.message)
+                val message = error.message
+                deliver { onResult(null, message) }
             }
             activeDownloads.remove(remoteFileId)
         }
@@ -350,9 +386,9 @@ class IosAppFacade(
     // let it drop; the result of these calls is the error, not a return value.
     private fun unitCall(onResult: (String?) -> Unit, block: suspend () -> Unit) {
         scope.launch {
-            runCatching { block() }
-                .onSuccess { onResult(null) }
-                .onFailure { onResult(it.message ?: it::class.simpleName) }
+            val failure = runCatching { block() }.exceptionOrNull()
+            val message = failure?.let { it.message ?: it::class.simpleName }
+            deliver { onResult(message) }
         }
     }
 }
