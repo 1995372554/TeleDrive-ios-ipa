@@ -75,7 +75,7 @@ class IosAppFacade(
     private val transport = CInteropTdJsonTransport().also { transport ->
         // Before createClientId: TDLib's default handler prints to stdout and aborts the process
         // on a fatal error, and on a device neither is observable.
-        transport.installLogHandler(CInteropTdJsonTransport.LOG_LEVEL_ERROR) { message ->
+        transport.installLogHandler(CInteropTdJsonTransport.LOG_LEVEL_INFO) { message ->
             SafeLog.w(TAG, "tdlib: " + message)
         }
     }

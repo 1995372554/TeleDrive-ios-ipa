@@ -79,8 +79,11 @@ class CInteropTdJsonTransport : TdJsonTransport {
     }
 
     companion object {
-        // td_log.h verbosity levels. Only errors by default: the warning level is noisy enough to
-        // cost real time on launch, and nothing below it helps diagnose a crash.
+        // td_log.h verbosity levels: 0 fatal, 1 errors, 2 warnings, 3 informational. The facade
+        // installs INFO: warnings and info lines are what diagnose a silent TDLib, and the extra
+        // noise only exists while sign-in is being tracked down.
         const val LOG_LEVEL_ERROR: Int = 1
+
+        const val LOG_LEVEL_INFO: Int = 3
     }
 }

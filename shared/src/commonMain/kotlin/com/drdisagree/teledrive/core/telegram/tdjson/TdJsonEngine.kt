@@ -119,6 +119,7 @@ class TdJsonEngine(
                 if (raw != null) dispatch(raw)
             }
         }
+        SafeLog.d(TAG, "receive loop started for client $clientId")
     }
 
     /**

@@ -94,8 +94,18 @@ class TdJsonTelegramClient(
             engine.setListener { onUpdate(it) }
             engine.start()
             started = true
-            val version = engine.execute(TdRequestBuilder("getOption").str("name", "version"))
-            SafeLog.d(TAG, "TDLib ${version?.stringOrNull("value") ?: "?"} starting")
+            // The first request to a client id is what makes TDLib create the instance and
+            // start emitting updates - td_json_client.h: "The TDLib instance will not send
+            // updates until the first request is sent to it". getOption(version) is the
+            // cheapest such request. td_execute cannot replace it: the synchronous interface
+            // never touches the instance, so without this send the waitTdlibParameters update
+            // never arrives and sign-in waits forever - the exact symptom on the device.
+            val version = engine.send(
+                TdRequestBuilder("getOption").str("name", "version"),
+                timeout = 10.seconds,
+                allowError = true,
+            )
+            SafeLog.d(TAG, "TDLib ${version.stringOrNull("value") ?: "?"} starting")
         }
     }
 
