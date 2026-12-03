@@ -16,6 +16,12 @@ struct ContainerPaths {
             let value = try fm.url(for: directory, in: .userDomainMask, appropriateFor: nil, create: true)
             return value.path
         }
+        return ContainerPaths(
+            documents: try url(.documentDirectory),
+            library: try url(.applicationSupportDirectory),
+            caches: try url(.cachesDirectory)
+        )
+    }
 
     /// Creates every directory the Kotlin side expects.
     ///
@@ -28,12 +34,6 @@ struct ContainerPaths {
         for path in paths {
             try fm.createDirectory(atPath: path, withIntermediateDirectories: true)
         }
-    }
-        return ContainerPaths(
-            documents: try url(.documentDirectory),
-            library: try url(.applicationSupportDirectory),
-            caches: try url(.cachesDirectory)
-        )
     }
 }
 
