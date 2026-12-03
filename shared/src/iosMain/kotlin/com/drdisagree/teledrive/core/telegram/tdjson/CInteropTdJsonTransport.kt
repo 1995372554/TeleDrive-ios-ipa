@@ -52,8 +52,14 @@ class CInteropTdJsonTransport : TdJsonTransport {
      * on tap. Installing these leaves a trail before the abort happens.
      */
     fun installLogHandler(level: Int = LOG_LEVEL_ERROR, sink: (String) -> Unit) {
-        td_set_log_message_callback(level) { _, message -> message?.toKString()?.let(sink) }
-        td_set_log_fatal_error_callback { message -> message?.toKString()?.let(sink) }
+        td_set_log_message_callback(level) { _: Int, message: CPointer<ByteVar>? ->
+            message?.toKString()?.let(sink)
+            Unit
+        }
+        td_set_log_fatal_error_callback { message: CPointer<ByteVar>? ->
+            message?.toKString()?.let(sink)
+            Unit
+        }
     }
 
     companion object {
