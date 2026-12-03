@@ -153,7 +153,8 @@ final class AppModel: ObservableObject {
     // ---- drives and files -----------------------------------------------------------------
 
     func refreshDrives() {
-        let chatIds = driveIds
+        // Kotlin's List<Long> bridges as [KotlinLong]; [Int64] is not accepted implicitly.
+        let chatIds: [KotlinLong] = driveIds.map { KotlinLong(value: $0) }
         facade?.refreshDrives(chatIds: chatIds, onResult: { [weak self] message in
             if let message { self?.lastError = message }
         })
