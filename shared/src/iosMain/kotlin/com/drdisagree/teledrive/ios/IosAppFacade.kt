@@ -172,7 +172,9 @@ class IosAppFacade(
     init {
         // Crash diagnosis depends on this: TDLib's fatal handler aborts the process, so whatever
         // preceded the crash has to already be on disk. Swift created the logs directory before
-        // this class was constructed, so the append target exists.
+        // this class was constructed, so the append target exists. Verbose stays on while the
+        // sign-in flow is being diagnosed: the debug lines carry what TDLib actually answered.
+        SafeLog.verbose = true
         SafeLog.sink = IosFileLogSink(directories.debugLogs + "/teledrive.log")
 
         scope.launch {
@@ -225,7 +227,12 @@ class IosAppFacade(
                 client.authState.first { it is TelegramAuthState.WaitingForPhoneNumber }
             }
             if (reached == null) {
-                error("Telegram did not reach the phone number step; check api_id and api_hash")
+                val sink = SafeLog.sink
+                val tail = (sink as? IosFileLogSink)?.readTail().orEmpty()
+                error(
+                    "Telegram did not reach the phone number step.\n--- log tail ---\n" +
+                        tail.ifBlank { "(no log output)" },
+                )
             }
             client.submitPhoneNumber(phoneNumber)
         }

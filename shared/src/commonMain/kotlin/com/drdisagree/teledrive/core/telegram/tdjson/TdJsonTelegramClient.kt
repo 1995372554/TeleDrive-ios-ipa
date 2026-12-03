@@ -101,7 +101,10 @@ class TdJsonTelegramClient(
 
     private suspend fun sendTdlibParameters() {
         val creds = credentials ?: return
-        engine.send(
+        // The response is logged, not dropped: with allowError the error object comes back as a
+        // value, and a silent swallow here is exactly how a stuck "Initializing" with no message
+        // presents itself.
+        val response = engine.send(
             TdRequestBuilder("setTdlibParameters")
                 .bool("use_test_dc", false)
                 .str("database_directory", "$filesDirectory/tdlib-db")
@@ -122,6 +125,7 @@ class TdJsonTelegramClient(
             timeout = 60.seconds,
             allowError = true,
         )
+        SafeLog.d(TAG, "setTdlibParameters -> " + response.typeName() + " " + response.toString().take(300))
     }
 
     // ---------------------------------------------------------------------------------------

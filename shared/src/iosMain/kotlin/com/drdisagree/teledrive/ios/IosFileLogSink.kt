@@ -9,6 +9,7 @@ import kotlinx.cinterop.ptr
 import kotlinx.cinterop.usePinned
 import platform.posix.fclose
 import platform.posix.fopen
+import platform.posix.fread
 import platform.posix.fwrite
 import platform.posix.localtime_r
 import platform.posix.time
@@ -72,6 +73,29 @@ class IosFileLogSink(private val path: String) : LogSink {
             bytes.usePinned { pinned ->
                 fwrite(pinned.addressOf(0), 1uL, bytes.size.toULong(), stream)
             }
+        } finally {
+            fclose(stream)
+        }
+    }
+
+    /**
+     * Returns the last [maxChars] characters of the log, or a short note when the file cannot
+     * be read. Used to surface diagnosis in the UI: the failure path shows what TDLib actually
+     * answered instead of a bare timeout.
+     */
+    fun readTail(maxChars: Int = 1500): String {
+        if (failed) return "(log unavailable)"
+        val stream = fopen(path, "r") ?: return "(log not created yet)"
+        try {
+            val bytes = ByteArray(64 * 1024)
+            val read = memScoped {
+                bytes.usePinned { pinned ->
+                    fread(pinned.addressOf(0), 1uL, bytes.size.toULong(), stream).toInt()
+                }
+            }
+            if (read <= 0) return "(log empty)"
+            val text = bytes.decodeToString(0, read)
+            return if (text.length > maxChars) text.substring(text.length - maxChars) else text
         } finally {
             fclose(stream)
         }
