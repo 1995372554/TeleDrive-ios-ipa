@@ -14,6 +14,7 @@ import com.drdisagree.teledrive.core.telegram.TelegramUser
 import com.drdisagree.teledrive.core.telegram.tdjson.CInteropTdJsonTransport
 import com.drdisagree.teledrive.core.telegram.tdjson.TdJsonEngine
 import com.drdisagree.teledrive.core.telegram.tdjson.TdJsonTelegramClient
+import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
@@ -22,6 +23,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * The single type the SwiftUI shell talks to.
@@ -178,7 +181,19 @@ class IosAppFacade(
     }
 
     fun submitPhoneNumber(phoneNumber: String, onResult: (String?) -> Unit) =
-        unitCall(onResult) { client.submitPhoneNumber(phoneNumber) }
+        unitCall(onResult) {
+            // setAuthenticationPhoneNumber is only valid in authorizationStateWaitPhoneNumber.
+            // The shell submits credentials and the number back to back, and the round trip that
+            // walks TDLib from waitTdlibParameters to waitPhoneNumber has to finish first or TDLib
+            // rejects the number with a 400.
+            val reached = withTimeoutOrNull(30.seconds) {
+                client.authState.first { it is TelegramAuthState.WaitingForPhoneNumber }
+            }
+            if (reached == null) {
+                error("Telegram did not reach the phone number step; check api_id and api_hash")
+            }
+            client.submitPhoneNumber(phoneNumber)
+        }
 
     fun submitCode(code: String, onResult: (String?) -> Unit) =
         unitCall(onResult) { client.submitCode(code) }
@@ -405,6 +420,14 @@ data class AuthSnapshot(
     val isWaitingForPassword: Boolean get() = status == AuthStatus.WAITING_FOR_PASSWORD
     val isRegistrationRequired: Boolean get() = status == AuthStatus.REGISTRATION_REQUIRED
     val isFailed: Boolean get() = status == AuthStatus.FAILED
+
+    /**
+     * True while the shell still has to collect api_id, api_hash and the phone number. Before
+     * TDLib has been handed credentials its state is UNINITIALIZED and after they are accepted it
+     * is WAITING_FOR_PHONE_NUMBER, and both mean "show the sign-in form" to the shell.
+     */
+    val needsCredentials: Boolean
+        get() = status == AuthStatus.UNINITIALIZED || status == AuthStatus.WAITING_FOR_PHONE_NUMBER
     val isTerminating: Boolean get() = status == AuthStatus.LOGGING_OUT || status == AuthStatus.CLOSED
 
     companion object {

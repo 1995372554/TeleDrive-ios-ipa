@@ -19,7 +19,7 @@ struct RootView: View {
         if let auth = model.auth {
             if auth.isReady {
                 DrivesView()
-            } else if auth.isWaitingForPhoneNumber {
+            } else if auth.needsCredentials {
                 PhoneEntryView()
             } else if auth.isWaitingForCode {
                 CredentialFormView(

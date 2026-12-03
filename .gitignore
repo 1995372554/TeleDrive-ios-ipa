@@ -32,3 +32,6 @@ secrets*
 
 # README screenshots: 14 MB of PNGs that no build step needs.
 .github/screenshots/
+
+# Local build outputs: the downloaded ipa and its artifact zip.
+dist/

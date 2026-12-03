@@ -44,6 +44,12 @@ class TdJsonEngine(
 
     private val listenerLock = Mutex()
 
+    private val replayLock = Mutex()
+
+    /** Last state updates seen before a listener existed; replayed when one attaches. */
+    private var cachedAuthorizationState: TdJson.Obj? = null
+    private var cachedConnectionState: TdJson.Obj? = null
+
     private var listener: (suspend (TdJson.Obj) -> Unit)? = null
 
     private var counter = 0L
@@ -66,6 +72,26 @@ class TdJsonEngine(
      */
     fun setListener(block: (suspend (TdJson.Obj) -> Unit)?) {
         listener = block
+        if (block == null) return
+        // Replay whatever arrived before anyone was listening. TDLib emits
+        // updateAuthorizationState(waitTdlibParameters) the moment the client is created and only
+        // emits each state once, so attaching a listener even slightly late would otherwise stall
+        // the whole sign-in flow with no way to recover.
+        scope.launch {
+            val replay = replayLock.withLock {
+                val cached = listOfNotNull(cachedAuthorizationState, cachedConnectionState)
+                cachedAuthorizationState = null
+                cachedConnectionState = null
+                cached
+            }
+            replay.forEach { update ->
+                try {
+                    block(update)
+                } catch (t: Throwable) {
+                    SafeLog.w(TAG, "Replaying " + update.typeName() + " failed", t)
+                }
+            }
+        }
     }
 
     fun start() {
@@ -110,10 +136,10 @@ class TdJsonEngine(
             try {
                 target(obj)
             } catch (t: Throwable) {
-                SafeLog.e(TAG, "Update listener threw for type=$type", t)
+                SafeLog.e(TAG, "Update listener threw for type=" + type, t)
             }
         } else {
-            SafeLog.d(TAG, "Update before listener attached: $type")
+            keepForReplay(obj, type)
         }
     }
 
@@ -185,6 +211,19 @@ class TdJsonEngine(
     }
 
     fun millisSinceLastUpdate(): Long = monotonicMillis() - lastSeenUpdateAt
+
+    /**
+     * Holds state updates that arrive before a listener is attached. Only these two types are
+     * cached: both are single-valued by nature, so the newest supersedes the rest, whereas file
+     * and message updates would need a real queue and a delivery guarantee we cannot give.
+     */
+    private suspend fun keepForReplay(obj: TdJson.Obj, type: String?) {
+        when (type) {
+            "updateAuthorizationState" -> replayLock.withLock { cachedAuthorizationState = obj }
+            "updateConnectionState" -> replayLock.withLock { cachedConnectionState = obj }
+            else -> SafeLog.d(TAG, "Update before listener attached: " + type)
+        }
+    }
 
     private fun nextExtra(): String = extraPrefix + (++counter)
 
