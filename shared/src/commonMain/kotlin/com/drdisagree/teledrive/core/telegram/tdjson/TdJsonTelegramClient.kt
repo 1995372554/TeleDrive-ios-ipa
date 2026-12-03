@@ -111,27 +111,34 @@ class TdJsonTelegramClient(
 
     private suspend fun sendTdlibParameters() {
         val creds = credentials ?: return
+        // The request carries one field, "parameters": the current tl schema nests everything
+        // inside a tdlibParameters object. A flat request is answered with 400 "Parameters
+        // aren't specified" (tdlib/td#1202), which is what the device log showed for every
+        // sign-in attempt while the state machine stayed on Initializing.
+        val parameters = tdObject("tdlibParameters") { builder ->
+            builder.bool("use_test_dc", false)
+            builder.str("database_directory", "$filesDirectory/tdlib-db")
+            builder.str("files_directory", "$filesDirectory/tdlib-files")
+            builder.bool("use_file_database", true)
+            builder.bool("use_chat_info_database", true)
+            builder.bool("use_message_database", true)
+            builder.bool("use_secret_chats", false)
+            builder.int("api_id", creds.apiId)
+            builder.str("api_hash", creds.apiHash)
+            builder.str("system_language_code", "en")
+            builder.str("device_model", "iPhone")
+            builder.str("system_version", "iOS")
+            builder.str("application_version", clientVersion)
+            builder.bool("enable_storage_optimizer", true)
+            builder.bool("ignore_file_names", false)
+            builder.raw("database_encryption_key", TdJson.Str(databaseKey.base64Encode()))
+        }
         // The response is logged, not dropped: with allowError the error object comes back as a
         // value, and a silent swallow here is exactly how a stuck "Initializing" with no message
         // presents itself.
         val response = engine.send(
             TdRequestBuilder("setTdlibParameters")
-                .bool("use_test_dc", false)
-                .str("database_directory", "$filesDirectory/tdlib-db")
-                .str("files_directory", "$filesDirectory/tdlib-files")
-                .bool("use_file_database", true)
-                .bool("use_chat_info_database", true)
-                .bool("use_message_database", true)
-                .bool("use_secret_chats", false)
-                .int("api_id", creds.apiId)
-                .str("api_hash", creds.apiHash)
-                .str("system_language_code", "en")
-                .str("device_model", "iPhone")
-                .str("system_version", "iOS")
-                .str("application_version", clientVersion)
-                .bool("enable_storage_optimizer", true)
-                .bool("ignore_file_names", false)
-                .raw("database_encryption_key", TdJson.Str(databaseKey.base64Encode())),
+                .obj("parameters", parameters),
             timeout = 60.seconds,
             allowError = true,
         )
