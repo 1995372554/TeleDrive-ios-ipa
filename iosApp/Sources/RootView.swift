@@ -82,10 +82,95 @@ struct RootView: View {
             } else if auth.isTerminating {
                 ProgressView("Closing…")
             } else {
-                ProgressView("Starting…")
+                StartingDiagnosticView()
             }
         } else {
+            StartingDiagnosticView()
+        }
+    }
+}
+
+/// Shown while sign-in has not reached any known step. Exposes the engine log in place:
+/// on a device neither stdout nor the system log is reachable from outside, so the file
+/// inside the container is the only witness - and reading it from Swift works even when
+/// the Kotlin side died before it could report anything.
+private struct StartingDiagnosticView: View {
+    @EnvironmentObject private var model: AppModel
+    @State private var logTail: String = "(not loaded)"
+    @State private var exported: String?
+
+    var body: some View {
+        VStack(spacing: 14) {
             ProgressView("Starting…")
+            if let message = model.lastError {
+                Text(message)
+                    .font(.footnote)
+                    .foregroundStyle(.red)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
+            }
+            Button("Show engine log") {
+                logTail = DiagnosticLog.readTail()
+            }
+            Button("Export log to Files") {
+                exported = DiagnosticLog.exportToDocuments()
+            }
+            if let exported {
+                Text("Saved to " + exported)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal)
+            }
+            ScrollView {
+                Text(logTail)
+                    .font(.system(size: 11, design: .monospaced))
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
+            }
+            .frame(maxHeight: 260)
+            .background(Color(.systemGray6))
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .padding(.horizontal)
+        }
+        .padding()
+    }
+}
+
+/// Reads and exports the TDLib engine log without going through the facade.
+private enum DiagnosticLog {
+    private static var logURL: URL? {
+        let fm = FileManager.default
+        guard let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        return support.appendingPathComponent("TeleDrive/logs/teledrive.log")
+    }
+
+    /// Last few kilobytes, sized to stay readable on screen while still covering the
+    /// interesting exchange.
+    static func readTail(maxBytes: Int = 6 * 1024) -> String {
+        guard let url = logURL, let data = try? Data(contentsOf: url) else {
+            return "(log not written yet)"
+        }
+        let start = max(0, data.count - maxBytes)
+        let slice = data.subdata(in: start..<data.count)
+        return String(data: slice, encoding: .utf8) ?? "(log not utf-8)"
+    }
+
+    /// Copies the log into Documents, which the Files app exposes (UIFileSharingEnabled).
+    static func exportToDocuments() -> String? {
+        guard let url = logURL,
+              let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+            return nil
+        }
+        let target = docs.appendingPathComponent("teledrive-debug.log")
+        do {
+            let data = try Data(contentsOf: url)
+            try data.write(to: target, options: .atomic)
+            return "Files/On My iPhone/TeleDrive/teledrive-debug.log"
+        } catch {
+            return "export failed: " + error.localizedDescription
         }
     }
 }
