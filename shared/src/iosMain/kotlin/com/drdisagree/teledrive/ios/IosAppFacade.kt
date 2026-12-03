@@ -3,6 +3,7 @@ package com.drdisagree.teledrive.ios
 import com.drdisagree.teledrive.core.common.SafeLog
 import com.drdisagree.teledrive.core.crypto.RootKeyCredentialCipher
 import com.drdisagree.teledrive.core.crypto.RootKeyTdlibDatabaseKeyProvider
+import com.drdisagree.teledrive.core.files.DatabaseWiper
 import com.drdisagree.teledrive.core.files.IosStorageDirectories
 import com.drdisagree.teledrive.core.telegram.RemoteDocument
 import com.drdisagree.teledrive.core.telegram.StorageChannel
@@ -107,7 +108,8 @@ class IosAppFacade(
         clientVersion = clientVersion,
         // The engine streams downloads itself; this hook exists for callers that resolve a path
         // they already own, and the shell has none.
-        readFile = { null }
+        readFile = { null },
+        wipeDatabaseDirectory = { directory -> DatabaseWiper.wipe(directory) },
     )
 
     // ---- observable state -----------------------------------------------------------------

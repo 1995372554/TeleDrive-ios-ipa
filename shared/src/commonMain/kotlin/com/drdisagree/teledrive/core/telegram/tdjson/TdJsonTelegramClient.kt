@@ -50,6 +50,8 @@ class TdJsonTelegramClient(
     private val filesDirectory: String,
     private val clientVersion: String,
     private val readFile: (String) -> ByteArray?,
+    /** Deletes the TDLib database directory when the key handshake hits a broken db. */
+    private val wipeDatabaseDirectory: (String) -> Unit = {},
 ) : TelegramClient {
 
     /**
@@ -155,13 +157,25 @@ class TdJsonTelegramClient(
     private suspend fun sendDatabaseEncryptionKey() {
         if (databaseKeyChecked) return
         databaseKeyChecked = true
-        val response = engine.send(
-            TdRequestBuilder("checkDatabaseEncryptionKey")
-                .raw("encryption_key", TdJson.Str(databaseKey.base64Encode())),
-            timeout = 60.seconds,
-            allowError = true,
-        )
-        SafeLog.d(TAG, "checkDatabaseEncryptionKey -> " + response.typeName() + " " + response.toString().take(300))
+        // TDLib releases before 1.8.6 keep two ways to fail here. A database that was created
+        // before the key arrived (every run that shipped the old handshake) is converted in
+        // place with sqlcipher_export, and that conversion dies with a 400. Deleting the
+        // directory and asking again is the self-healing path: TDLib then creates a fresh
+        // database encrypted with the key we hand it, instead of resurrecting a broken one.
+        val databaseDirectory = "$filesDirectory/tdlib-db"
+        for (attempt in 1..2) {
+            val response = engine.send(
+                TdRequestBuilder("checkDatabaseEncryptionKey")
+                    .raw("encryption_key", TdJson.Str(databaseKey.base64Encode())),
+                timeout = 60.seconds,
+                allowError = true,
+            )
+            SafeLog.d(TAG, "checkDatabaseEncryptionKey -> " + response.typeName() + " " + response.toString().take(300))
+            if (response.typeName() != "error" || attempt == 2) return
+            SafeLog.d(TAG, "wiping " + databaseDirectory + " and retrying with a fresh database")
+            runCatching { wipeDatabaseDirectory(databaseDirectory) }
+                .onFailure { SafeLog.w(TAG, "database wipe failed", it) }
+        }
     }
 
     // ---------------------------------------------------------------------------------------
