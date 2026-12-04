@@ -29,7 +29,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.channelFlow
-import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -121,7 +120,10 @@ class TdJsonTelegramClient(
     }
 
     private suspend fun sendTdlibParameters() {
+        // Claimed before the request goes out: the waitTdlibParameters update and the explicit
+        // call after a rebuild can otherwise both pass the guard and send the request twice.
         if (parametersSent) return
+        parametersSent = true
         val creds = credentials ?: return
         // The request carries one field, "parameters": the current tl schema nests everything
         // inside a tdlibParameters object. A flat request is answered with 400 "Parameters
@@ -153,8 +155,13 @@ class TdJsonTelegramClient(
             timeout = 60.seconds,
             allowError = true,
         )
-        parametersSent = true
+        // Only a real acknowledgement keeps the claim. Leaving it set after a failure made every
+        // later attempt a no-op, so a transient "Can't lock file" left sign-in on Initializing.
         SafeLog.d(TAG, "setTdlibParameters -> " + response.typeName() + " " + response.toString().take(300))
+        if (response.typeName() == "error") {
+            parametersSent = false
+            if (!databaseRebuilt) scope.launch { rebuildDatabase() }
+        }
     }
 
     /**
@@ -181,9 +188,17 @@ class TdJsonTelegramClient(
         // wipe the running TDLib refuses setTdlibParameters ("encryption key is needed") while
         // checkDatabaseEncryptionKey cannot open the deleted binlog. Closing the instance,
         // wiping the directory and starting a fresh handshake is the only consistent path.
+        // The key is empty on purpose. TDLib below 1.8.6 creates the database unencrypted
+        // inside setTdlibParameters and only converts it here, through SQLCipher:
+        //     [query:SELECT sqlcipher_export('encrypted')] to database ".../tdlib-db/..."
+        // That conversion fails on this build on every launch, so a non-empty key can never get
+        // past this step. An empty key tells TDLib to leave the database as it is, which the
+        // sandbox already covers: the directory sits inside the app container behind iOS Data
+        // Protection. The derived key stays in use for the credential cipher, where a readable
+        // copy would actually be a problem.
         val response = engine.send(
             TdRequestBuilder("checkDatabaseEncryptionKey")
-                .raw("encryption_key", TdJson.Str(databaseKey.base64Encode())),
+                .raw("encryption_key", TdJson.Str("")),
             timeout = 60.seconds,
             allowError = true,
         )
@@ -207,16 +222,10 @@ class TdJsonTelegramClient(
             SafeLog.w(TAG, "no credentials bound; cannot restart the handshake")
             return
         }
+        // close() now blocks until TDLib reports authorizationStateClosed, so by the time it
+        // returns the old instance has released td.binlog. A short grace period covers the last
+        // file handles being dropped by the OS.
         engine.close()
-        // close()'s ok only means the request was accepted: TDLib shuts down asynchronously,
-        // and the new instance must not touch td.binlog until the old one has released the
-        // file lock ("Can't lock file" is what the device showed otherwise). Wait for the
-        // closed authorization state with a hard deadline, then give the shutdown a moment.
-        runCatching {
-            withTimeoutOrNull(5.seconds) {
-                _authState.first { it is TelegramAuthState.Closed }
-            }
-        }
         delay(500)
         runCatching { wipeDatabaseDirectory("$filesDirectory/tdlib-db") }
             .onFailure { SafeLog.w(TAG, "database wipe failed", it) }

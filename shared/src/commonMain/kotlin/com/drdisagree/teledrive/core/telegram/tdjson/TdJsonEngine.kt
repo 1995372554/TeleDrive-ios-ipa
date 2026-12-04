@@ -50,6 +50,14 @@ class TdJsonEngine(
     private var cachedAuthorizationState: TdJson.Obj? = null
     private var cachedConnectionState: TdJson.Obj? = null
 
+    /**
+     * Completed when TDLib reports `authorizationStateClosed`, which is the only signal that the
+     * instance is really gone. A `close` request answers `ok` long before that: the teardown runs
+     * on TDLib's own thread and keeps td.binlog locked the whole time, so a second instance
+     * started too early fails with 400 "Can't lock file" - which is what the device log showed.
+     */
+    private var closedSignal = CompletableDeferred<Unit>()
+
     private var listener: (suspend (TdJson.Obj) -> Unit)? = null
 
     private var counter = 0L
@@ -167,6 +175,11 @@ class TdJsonEngine(
         if (type == "updateAuthorizationState" || type == "updateConnectionState") {
             lastSeenUpdateAt = monotonicMillis()
         }
+        if (type == "updateAuthorizationState" &&
+            obj.objOrNull("authorization_state")?.typeName() == "authorizationStateClosed"
+        ) {
+            closedSignal.complete(Unit)
+        }
         // Never run the listener here: see updateQueue.
         updateQueue.trySend(obj)
     }
@@ -217,7 +230,7 @@ class TdJsonEngine(
      * TDLib destroys an instance as soon as `close` is acknowledged, so this must run before the
      * process exits or the database may be left in a half-written state.
      */
-    suspend fun close(timeout: Duration = 10.seconds) {
+    suspend fun close(timeout: Duration = 10.seconds, waitForClosed: Duration = 20.seconds) {
         if (closed) return
         // The close acknowledgement arrives through the receive loop, so the loop has to stay
         // alive until the request completes. Setting `closed` first would stop the loop before
@@ -225,6 +238,13 @@ class TdJsonEngine(
         val job = receiveJob
         try {
             send(TdRequestBuilder("close"), timeout = timeout, allowError = true)
+            // `ok` only means the request was accepted. Wait for authorizationStateClosed
+            // before cancelling the loops, otherwise nothing ever observes the real teardown
+            // and the file lock outlives this call.
+            val shutdown = withTimeoutOrNull(waitForClosed) { closedSignal.await() }
+            if (shutdown == null) {
+                SafeLog.w(TAG, "TDLib did not report authorizationStateClosed within " + waitForClosed)
+            }
         } catch (t: Throwable) {
             SafeLog.w(TAG, "close request failed", t)
         } finally {
@@ -263,6 +283,7 @@ class TdJsonEngine(
         pending.clear()
         cachedAuthorizationState = null
         cachedConnectionState = null
+        closedSignal = CompletableDeferred()
         clientId = transport.createClientId()
         counter = 0L
         extraPrefix = "td-${clientId}-"
