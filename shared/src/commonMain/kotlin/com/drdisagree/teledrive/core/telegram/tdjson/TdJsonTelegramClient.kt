@@ -29,9 +29,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 
@@ -102,12 +104,19 @@ class TdJsonTelegramClient(
             // cheapest such request. td_execute cannot replace it: the synchronous interface
             // never touches the instance, so without this send the waitTdlibParameters update
             // never arrives and sign-in waits forever - the exact symptom on the device.
-            val version = engine.send(
-                TdRequestBuilder("getOption").str("name", "version"),
-                timeout = 10.seconds,
-                allowError = true,
-            )
-            SafeLog.d(TAG, "TDLib ${version.stringOrNull("value") ?: "?"} starting")
+            // Best effort only: if this probe times out (it did on the device right after a
+            // rebuild), the next real request wakes TDLib just the same - an exception here
+            // would kill the handshake coroutine before setTdlibParameters ever runs.
+            val version = runCatching {
+                engine.send(
+                    TdRequestBuilder("getOption").str("name", "version"),
+                    timeout = 10.seconds,
+                    allowError = true,
+                )
+            }.onFailure {
+                SafeLog.w(TAG, "version probe failed; continuing", it)
+            }.getOrNull()
+            SafeLog.d(TAG, "TDLib ${version?.stringOrNull("value") ?: "?"} starting")
         }
     }
 
@@ -199,6 +208,16 @@ class TdJsonTelegramClient(
             return
         }
         engine.close()
+        // close()'s ok only means the request was accepted: TDLib shuts down asynchronously,
+        // and the new instance must not touch td.binlog until the old one has released the
+        // file lock ("Can't lock file" is what the device showed otherwise). Wait for the
+        // closed authorization state with a hard deadline, then give the shutdown a moment.
+        runCatching {
+            withTimeoutOrNull(5.seconds) {
+                _authState.first { it is TelegramAuthState.Closed }
+            }
+        }
+        delay(500)
         runCatching { wipeDatabaseDirectory("$filesDirectory/tdlib-db") }
             .onFailure { SafeLog.w(TAG, "database wipe failed", it) }
         parametersSent = false
