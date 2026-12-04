@@ -159,9 +159,13 @@ class TdJsonTelegramClient(
         databaseKeyChecked = true
         // TDLib releases before 1.8.6 keep two ways to fail here. A database that was created
         // before the key arrived (every run that shipped the old handshake) is converted in
-        // place with sqlcipher_export, and that conversion dies with a 400. Deleting the
-        // directory and asking again is the self-healing path: TDLib then creates a fresh
-        // database encrypted with the key we hand it, instead of resurrecting a broken one.
+        // place with sqlcipher_export, and that conversion dies with a 400.
+        //
+        // Deleting the directory alone is not enough: the binlog is opened by
+        // setTdlibParameters, so the retry must redo that step after the wipe, otherwise the
+        // second check fails with "td.binlog can't be opened" - exactly what the device log
+        // showed for the first shipped wipe. Redoing setTdlibParameters recreates the binlog
+        // and the following check creates a fresh database encrypted with our key.
         val databaseDirectory = "$filesDirectory/tdlib-db"
         for (attempt in 1..2) {
             val response = engine.send(
@@ -175,6 +179,8 @@ class TdJsonTelegramClient(
             SafeLog.d(TAG, "wiping " + databaseDirectory + " and retrying with a fresh database")
             runCatching { wipeDatabaseDirectory(databaseDirectory) }
                 .onFailure { SafeLog.w(TAG, "database wipe failed", it) }
+            SafeLog.d(TAG, "re-running setTdlibParameters on the fresh directory")
+            sendTdlibParameters()
         }
     }
 
