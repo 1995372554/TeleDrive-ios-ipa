@@ -32,7 +32,7 @@ class TdJsonEngine(
     private val receiveTimeoutSeconds: Double = 1.0,
 ) {
 
-    private val clientId: Int = transport.createClientId()
+    private var clientId: Int = transport.createClientId()
 
     private val startedAt = TimeSource.Monotonic.markNow()
 
@@ -72,9 +72,9 @@ class TdJsonEngine(
      * and those wait for responses that only the receive loop can deliver. Running the listener
      * on the loop therefore deadlocked it against itself until the request timed out.
      */
-    private val updateQueue = Channel<TdJson.Obj>(capacity = Channel.UNLIMITED)
+    private var updateQueue = Channel<TdJson.Obj>(capacity = Channel.UNLIMITED)
 
-    val extraPrefix: String = "td-${clientId}-"
+    var extraPrefix: String = "td-${clientId}-"
 
     /**
      * The listener runs inside the receive loop, so it may suspend. A handler that blocks here
@@ -106,6 +106,7 @@ class TdJsonEngine(
 
     fun start() {
         if (receiveJob != null) return
+        updateQueue = Channel(capacity = Channel.UNLIMITED)
         updateJob = scope.launch { processUpdates() }
         receiveJob = scope.launch {
             while (isActive && !closed) {
@@ -136,6 +137,9 @@ class TdJsonEngine(
             }
             try {
                 target(update)
+            } catch (t: kotlinx.coroutines.CancellationException) {
+                // A cancelled predecessor (engine restart) is not an error.
+                throw t
             } catch (t: Throwable) {
                 SafeLog.e(TAG, "Update listener threw for type=" + type, t)
             }
@@ -235,6 +239,37 @@ class TdJsonEngine(
             pending.values.forEach { d -> d.cancel() }
             pending.clear()
         }
+    }
+    /**
+     * Tears down the current TDLib instance and starts a fresh one on a new client id.
+     *
+     * A broken-database recovery cannot reuse the instance: after the wipe it refuses
+     * setTdlibParameters ("encryption key is needed") while checkDatabaseEncryptionKey cannot
+     * open the deleted binlog - a state only a fresh instance can leave. The listener is
+     * re-attached by the caller through its normal start path.
+     */
+    fun restart() {
+        // Plain synchronization: Mutex.withLock needs a coroutine, and restart runs on the
+        // caller's context from inside the update handler, which is already serialized.
+        closed = true
+        receiveJob?.cancel()
+        receiveJob = null
+        updateJob?.cancel()
+        updateJob = null
+        updateQueue.close()
+        synchronized(pendingLock) {
+            pending.values.forEach { d -> d.cancel() }
+            pending.clear()
+        }
+        synchronized(replayLock) {
+            cachedAuthorizationState = null
+            cachedConnectionState = null
+        }
+        clientId = transport.createClientId()
+        counter = 0L
+        extraPrefix = "td-${clientId}-"
+        closed = false
+        start()
     }
 
     fun millisSinceLastUpdate(): Long = monotonicMillis() - lastSeenUpdateAt

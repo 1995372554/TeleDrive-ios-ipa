@@ -112,6 +112,7 @@ class TdJsonTelegramClient(
     }
 
     private suspend fun sendTdlibParameters() {
+        if (parametersSent) return
         val creds = credentials ?: return
         // The request carries one field, "parameters": the current tl schema nests everything
         // inside a tdlibParameters object. A flat request is answered with 400 "Parameters
@@ -143,6 +144,7 @@ class TdJsonTelegramClient(
             timeout = 60.seconds,
             allowError = true,
         )
+        parametersSent = true
         SafeLog.d(TAG, "setTdlibParameters -> " + response.typeName() + " " + response.toString().take(300))
     }
 
@@ -152,7 +154,12 @@ class TdJsonTelegramClient(
      * no encryption-key field of its own and the next state waits for checkDatabaseEncryptionKey.
      * The guard makes re-entry harmless - a replayed state must not resend the key.
      */
+    private var parametersSent = false
+
     private var databaseKeyChecked = false
+
+    /** Set once the broken-database rebuild has run; a second failure must not loop. */
+    private var databaseRebuilt = false
 
     private suspend fun sendDatabaseEncryptionKey() {
         if (databaseKeyChecked) return
@@ -161,27 +168,46 @@ class TdJsonTelegramClient(
         // before the key arrived (every run that shipped the old handshake) is converted in
         // place with sqlcipher_export, and that conversion dies with a 400.
         //
-        // Deleting the directory alone is not enough: the binlog is opened by
-        // setTdlibParameters, so the retry must redo that step after the wipe, otherwise the
-        // second check fails with "td.binlog can't be opened" - exactly what the device log
-        // showed for the first shipped wipe. Redoing setTdlibParameters recreates the binlog
-        // and the following check creates a fresh database encrypted with our key.
-        val databaseDirectory = "$filesDirectory/tdlib-db"
-        for (attempt in 1..2) {
-            val response = engine.send(
-                TdRequestBuilder("checkDatabaseEncryptionKey")
-                    .raw("encryption_key", TdJson.Str(databaseKey.base64Encode())),
-                timeout = 60.seconds,
-                allowError = true,
-            )
-            SafeLog.d(TAG, "checkDatabaseEncryptionKey -> " + response.typeName() + " " + response.toString().take(300))
-            if (response.typeName() != "error" || attempt == 2) return
-            SafeLog.d(TAG, "wiping " + databaseDirectory + " and retrying with a fresh database")
-            runCatching { wipeDatabaseDirectory(databaseDirectory) }
-                .onFailure { SafeLog.w(TAG, "database wipe failed", it) }
-            SafeLog.d(TAG, "re-running setTdlibParameters on the fresh directory")
-            sendTdlibParameters()
+        // Rebuilding needs a whole new instance, not just a redo on the live one: after the
+        // wipe the running TDLib refuses setTdlibParameters ("encryption key is needed") while
+        // checkDatabaseEncryptionKey cannot open the deleted binlog. Closing the instance,
+        // wiping the directory and starting a fresh handshake is the only consistent path.
+        val response = engine.send(
+            TdRequestBuilder("checkDatabaseEncryptionKey")
+                .raw("encryption_key", TdJson.Str(databaseKey.base64Encode())),
+            timeout = 60.seconds,
+            allowError = true,
+        )
+        SafeLog.d(TAG, "checkDatabaseEncryptionKey -> " + response.typeName() + " " + response.toString().take(300))
+        if (response.typeName() != "error" || databaseRebuilt) return
+        // The rebuild must not run on this coroutine: engine.restart() below cancels the
+        // update processor that is executing us, and every later suspension point here would
+        // die with a silent CancellationException. Hand it to a fresh coroutine instead.
+        scope.launch { rebuildDatabase() }
+    }
+
+    /**
+     * Tears down TDLib, deletes the broken database and redrives the handshake from scratch
+     * on a brand-new instance. Must run off the update processor - see the launch above.
+     */
+    private suspend fun rebuildDatabase() {
+        databaseRebuilt = true
+        SafeLog.d(TAG, "rebuilding the TDLib database from scratch")
+        val credentials = credentials
+        if (credentials == null) {
+            SafeLog.w(TAG, "no credentials bound; cannot restart the handshake")
+            return
         }
+        engine.close()
+        runCatching { wipeDatabaseDirectory("$filesDirectory/tdlib-db") }
+            .onFailure { SafeLog.w(TAG, "database wipe failed", it) }
+        parametersSent = false
+        databaseKeyChecked = false
+        started = false
+        engine.restart()
+        start(credentials)
+        sendTdlibParameters()
+        sendDatabaseEncryptionKey()
     }
 
     // ---------------------------------------------------------------------------------------
