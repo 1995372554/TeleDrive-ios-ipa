@@ -249,22 +249,20 @@ class TdJsonEngine(
      * re-attached by the caller through its normal start path.
      */
     fun restart() {
-        // Plain synchronization: Mutex.withLock needs a coroutine, and restart runs on the
-        // caller's context from inside the update handler, which is already serialized.
+        // No locking here: `synchronized` is JVM-only and Kotlin/Native commonMain cannot
+        // resolve it, while Mutex.withLock needs a coroutine. Safety comes from ordering -
+        // both loops are cancelled above, so no other thread touches these structures, and
+        // restart itself only ever runs from the rebuild coroutine (single caller).
         closed = true
         receiveJob?.cancel()
         receiveJob = null
         updateJob?.cancel()
         updateJob = null
         updateQueue.close()
-        synchronized(pendingLock) {
-            pending.values.forEach { d -> d.cancel() }
-            pending.clear()
-        }
-        synchronized(replayLock) {
-            cachedAuthorizationState = null
-            cachedConnectionState = null
-        }
+        pending.values.forEach { d -> d.cancel() }
+        pending.clear()
+        cachedAuthorizationState = null
+        cachedConnectionState = null
         clientId = transport.createClientId()
         counter = 0L
         extraPrefix = "td-${clientId}-"
