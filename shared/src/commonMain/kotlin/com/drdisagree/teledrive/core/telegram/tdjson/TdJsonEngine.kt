@@ -119,7 +119,14 @@ class TdJsonEngine(
         receiveJob = scope.launch {
             while (isActive && !closed) {
                 val raw = try {
-                    transport.receive(receiveTimeoutSeconds)
+                    // Serialized process-wide. TDLib has a single receiver thread and aborts the
+                    // whole process when td_receive is entered twice at once - which happens
+                    // whenever a retired loop is still parked inside the call while a replacement
+                    // instance starts. Serializing makes that overlap impossible rather than
+                    // merely unlikely.
+                    receiveLock.withLock { transport.receive(receiveTimeoutSeconds) }
+                } catch (t: kotlinx.coroutines.CancellationException) {
+                    break
                 } catch (t: Throwable) {
                     SafeLog.e(TAG, "td_receive failed", t)
                     fatalErrors.trySend(t)
@@ -252,6 +259,10 @@ class TdJsonEngine(
         }
         receiveJob = null
         job?.cancel()
+        // Cancelling a coroutine does not interrupt a blocking td_receive call: the loop stays
+        // inside the C call until the receive timeout expires. Waiting here guarantees that no
+        // thread is still in td_receive when a caller starts the next instance.
+        withTimeoutOrNull(5.seconds) { job?.join() }
         updateJob?.cancel()
         updateJob = null
         updateQueue.close()
@@ -268,16 +279,22 @@ class TdJsonEngine(
      * open the deleted binlog - a state only a fresh instance can leave. The listener is
      * re-attached by the caller through its normal start path.
      */
-    fun restart() {
+    suspend fun restart() {
         // No locking here: `synchronized` is JVM-only and Kotlin/Native commonMain cannot
         // resolve it, while Mutex.withLock needs a coroutine. Safety comes from ordering -
         // both loops are cancelled above, so no other thread touches these structures, and
         // restart itself only ever runs from the rebuild coroutine (single caller).
         closed = true
-        receiveJob?.cancel()
+        val previousReceive = receiveJob
+        val previousUpdates = updateJob
         receiveJob = null
-        updateJob?.cancel()
         updateJob = null
+        previousReceive?.cancel()
+        previousUpdates?.cancel()
+        // A cancelled coroutine still has to unwind out of the blocking td_receive call. Starting
+        // the replacement loop before that happens puts two threads in td_receive at the same
+        // time, which TDLib punishes with a fatal abort - the crash seen on device.
+        withTimeoutOrNull(5.seconds) { previousReceive?.join() }
         updateQueue.close()
         pending.values.forEach { d -> d.cancel() }
         pending.clear()
@@ -324,6 +341,16 @@ class TdJsonEngine(
 
     private companion object {
         const val TAG = "TdJsonEngine"
+
+        /**
+         * Guards every `td_receive` call in the process.
+         *
+         * Cancelling a coroutine cannot interrupt a blocking C call, so a retired loop can still
+         * be inside td_receive when its replacement starts. Two concurrent callers make TDLib
+         * fail its own consistency check inside ClientManager::receive, and that check ends in
+         * abort() - the crash reported from the device.
+         */
+        val receiveLock = Mutex()
     }
 }
 
