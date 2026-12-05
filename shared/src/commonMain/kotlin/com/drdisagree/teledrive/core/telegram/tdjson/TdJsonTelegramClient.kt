@@ -119,96 +119,72 @@ class TdJsonTelegramClient(
         }
     }
 
+    /**
+     * Hands TDLib its settings, including the database key.
+     *
+     * The shape of this request tracks TDLib 1.8.66 and is not interchangeable with older
+     * releases. Up to 1.8.7 the schema declared a `tdlibParameters` object that had no key field,
+     * and the key arrived later through checkDatabaseEncryptionKey - which re-encrypts the
+     * database with `SELECT sqlcipher_export(...)`. That step failed on every launch of the
+     * previous build, so sign-in never left Initializing. From 1.8.8 the object was flattened
+     * into 15 fields on setTdlibParameters itself, `database_encryption_key` among them, and
+     * checkDatabaseEncryptionKey disappeared. This is the same call the Android and desktop
+     * clients make.
+     */
     private suspend fun sendTdlibParameters() {
         // Claimed before the request goes out: the waitTdlibParameters update and the explicit
         // call after a rebuild can otherwise both pass the guard and send the request twice.
         if (parametersSent) return
         parametersSent = true
         val creds = credentials ?: return
-        // The request carries one field, "parameters": the current tl schema nests everything
-        // inside a tdlibParameters object. A flat request is answered with 400 "Parameters
-        // aren't specified" (tdlib/td#1202), which is what the device log showed for every
-        // sign-in attempt while the state machine stayed on Initializing.
-        val parameters = tdObject("tdlibParameters") { builder ->
-            builder.bool("use_test_dc", false)
-            builder.str("database_directory", "$filesDirectory/tdlib-db")
-            builder.str("files_directory", "$filesDirectory/tdlib-files")
-            builder.bool("use_file_database", true)
-            builder.bool("use_chat_info_database", true)
-            builder.bool("use_message_database", true)
-            builder.bool("use_secret_chats", false)
-            builder.int("api_id", creds.apiId)
-            builder.str("api_hash", creds.apiHash)
-            builder.str("system_language_code", "en")
-            builder.str("device_model", "iPhone")
-            builder.str("system_version", "iOS")
-            builder.str("application_version", clientVersion)
-            builder.bool("enable_storage_optimizer", true)
-            builder.bool("ignore_file_names", false)
-        }
+        val response = engine.send(
+            TdRequestBuilder("setTdlibParameters")
+                .bool("use_test_dc", false)
+                .str("database_directory", "$filesDirectory/tdlib-db")
+                .str("files_directory", "$filesDirectory/tdlib-files")
+                // bytes is base64 in the JSON interface. An empty value is not "no encryption":
+                // TdDb::as_db_key turns an empty key into the fixed raw key "cucumber", so the
+                // database is encrypted either way. Passing the real key is therefore the honest
+                // choice, and it is what makes the 401 below a meaningful signal.
+                .raw("database_encryption_key", TdJson.Str(databaseKey.base64Encode()))
+                .bool("use_file_database", true)
+                .bool("use_chat_info_database", true)
+                .bool("use_message_database", true)
+                .bool("use_secret_chats", false)
+                .int("api_id", creds.apiId)
+                .str("api_hash", creds.apiHash)
+                .str("system_language_code", "en")
+                .str("device_model", "iPhone")
+                .str("system_version", "iOS")
+                .str("application_version", clientVersion),
+            timeout = 60.seconds,
+            allowError = true,
+        )
         // The response is logged, not dropped: with allowError the error object comes back as a
         // value, and a silent swallow here is exactly how a stuck "Initializing" with no message
         // presents itself.
-        val response = engine.send(
-            TdRequestBuilder("setTdlibParameters")
-                .obj("parameters", parameters),
-            timeout = 60.seconds,
-            allowError = true,
-        )
-        // Only a real acknowledgement keeps the claim. Leaving it set after a failure made every
-        // later attempt a no-op, so a transient "Can't lock file" left sign-in on Initializing.
         SafeLog.d(TAG, "setTdlibParameters -> " + response.typeName() + " " + response.toString().take(300))
-        if (response.typeName() == "error") {
-            parametersSent = false
+        if (response.typeName() != "error") return
+        parametersSent = false
+        val code = response.intOrNull("code")
+        // 401 "Wrong database encryption key" means the directory holds a database written under
+        // a key this install no longer has - a reinstall, or the earlier builds that created the
+        // file before the key existed. Nothing can open it, so the only way forward is a new one.
+        if (code == WRONG_DATABASE_KEY_CODE) {
             if (!databaseRebuilt) scope.launch { rebuildDatabase() }
+            return
         }
+        // Anything else is reported instead of retried blind: a rebuild would just delete a
+        // database that may be perfectly good and reproduce the same failure.
+        _authState.value = TelegramAuthState.Failed(
+            response.stringOrNull("message") ?: "Telegram refused the client parameters (code $code)"
+        )
     }
 
-    /**
-     * Answers authorizationStateWaitEncryptionKey, which is how TDLib releases before 1.8.6
-     * hand over the database key. The v1.8.0 schema confirms the split: setTdlibParameters has
-     * no encryption-key field of its own and the next state waits for checkDatabaseEncryptionKey.
-     * The guard makes re-entry harmless - a replayed state must not resend the key.
-     */
     private var parametersSent = false
-
-    private var databaseKeyChecked = false
 
     /** Set once the broken-database rebuild has run; a second failure must not loop. */
     private var databaseRebuilt = false
-
-    private suspend fun sendDatabaseEncryptionKey() {
-        if (databaseKeyChecked) return
-        databaseKeyChecked = true
-        // TDLib releases before 1.8.6 keep two ways to fail here. A database that was created
-        // before the key arrived (every run that shipped the old handshake) is converted in
-        // place with sqlcipher_export, and that conversion dies with a 400.
-        //
-        // Rebuilding needs a whole new instance, not just a redo on the live one: after the
-        // wipe the running TDLib refuses setTdlibParameters ("encryption key is needed") while
-        // checkDatabaseEncryptionKey cannot open the deleted binlog. Closing the instance,
-        // wiping the directory and starting a fresh handshake is the only consistent path.
-        // The key is empty on purpose. TDLib below 1.8.6 creates the database unencrypted
-        // inside setTdlibParameters and only converts it here, through SQLCipher:
-        //     [query:SELECT sqlcipher_export('encrypted')] to database ".../tdlib-db/..."
-        // That conversion fails on this build on every launch, so a non-empty key can never get
-        // past this step. An empty key tells TDLib to leave the database as it is, which the
-        // sandbox already covers: the directory sits inside the app container behind iOS Data
-        // Protection. The derived key stays in use for the credential cipher, where a readable
-        // copy would actually be a problem.
-        val response = engine.send(
-            TdRequestBuilder("checkDatabaseEncryptionKey")
-                .raw("encryption_key", TdJson.Str("")),
-            timeout = 60.seconds,
-            allowError = true,
-        )
-        SafeLog.d(TAG, "checkDatabaseEncryptionKey -> " + response.typeName() + " " + response.toString().take(300))
-        if (response.typeName() != "error" || databaseRebuilt) return
-        // The rebuild must not run on this coroutine: engine.restart() below cancels the
-        // update processor that is executing us, and every later suspension point here would
-        // die with a silent CancellationException. Hand it to a fresh coroutine instead.
-        scope.launch { rebuildDatabase() }
-    }
 
     /**
      * Tears down TDLib, deletes the broken database and redrives the handshake from scratch
@@ -230,12 +206,10 @@ class TdJsonTelegramClient(
         runCatching { wipeDatabaseDirectory("$filesDirectory/tdlib-db") }
             .onFailure { SafeLog.w(TAG, "database wipe failed", it) }
         parametersSent = false
-        databaseKeyChecked = false
         started = false
         engine.restart()
         start(credentials)
         sendTdlibParameters()
-        sendDatabaseEncryptionKey()
     }
 
     // ---------------------------------------------------------------------------------------
@@ -269,10 +243,9 @@ class TdJsonTelegramClient(
                 TelegramAuthState.Initializing
             }
 
-            "authorizationStateWaitEncryptionKey" -> {
-                sendDatabaseEncryptionKey()
-                TelegramAuthState.Initializing
-            }
+            // No authorizationStateWaitEncryptionKey: TDLib 1.8.66 takes the key inside
+            // setTdlibParameters, so the state cannot occur. A replay from an old cached update
+            // must not resurrect the removed handshake, hence no branch.
 
             "authorizationStateWaitPhoneNumber" -> TelegramAuthState.WaitingForPhoneNumber
 
@@ -358,7 +331,12 @@ class TdJsonTelegramClient(
     }
 
     override suspend fun requestQrCodeAuthentication() {
-        engine.send(TdRequestBuilder("requestQrCodeAuthentication"), allowError = true)
+        engine.send(
+            // Empty, not omitted: TDLib's JSON reader turns a missing field into null and then
+            // hands the C++ side a null vector, which it dereferences without checking.
+            TdRequestBuilder("requestQrCodeAuthentication").nums("other_user_ids", emptyList()),
+            allowError = true,
+        )
     }
 
     override suspend fun restartAuthentication() {
@@ -396,7 +374,11 @@ class TdJsonTelegramClient(
     }
 
     override suspend fun resendCode() {
-        engine.send(TdRequestBuilder("resendAuthenticationCode"), allowError = true)
+        engine.send(
+            TdRequestBuilder("resendAuthenticationCode")
+                .obj("reason", tdObject("resendCodeReasonUserRequest")),
+            allowError = true,
+        )
     }
 
     override suspend fun logout() {
@@ -441,11 +423,12 @@ class TdJsonTelegramClient(
             return
         }
         val added = engine.send(
+            // Since 1.8.x the server/port/type triple lives inside a `proxy` constructor; the
+            // flat form this call used to send is a different (older) shape and is ignored.
             TdRequestBuilder("addProxy")
-                .str("server", proxy.host)
-                .int("port", proxy.port)
+                .obj("proxy", proxyObject(proxy))
                 .bool("enable", true)
-                .obj("type", proxyType(proxy)),
+                .str("comment", ""),
             allowError = true,
         )
         val id = added.intOrNull("id")
@@ -464,10 +447,45 @@ class TdJsonTelegramClient(
             lastProxyId
         } ?: throw TelegramException(-1, "Proxy was not registered")
         engine.send(
-            TdRequestBuilder("pingProxy").int("proxy_id", id),
+            // pingProxy measures a proxy description, not a registered id - enableProxy is what
+            // consumes ids. Sending proxy_id reached TDLib as an unknown field and the request
+            // was answered with an empty proxy (nullptr dereference territory).
+            TdRequestBuilder("pingProxy").obj("proxy", proxyObject(proxy)),
             timeout = 60.seconds,
             allowError = true,
         )
+    }
+
+    /** formattedText with no entities, which is what plain bodies always need. */
+    private fun formattedText(text: String): TdJson.Obj = tdObject("formattedText") {
+        it.str("text", text)
+        it.arr("entities", TdJson.Arr(emptyList()))
+    }
+
+    /** messageSendOptions with every flag at its default: a plain, immediate, unthreaded send. */
+    private fun defaultSendOptions(): TdJson.Obj = tdObject("messageSendOptions") { o ->
+        o.obj(
+            "suggested_post_info",
+            tdObject("inputSuggestedPostInfo") { s ->
+                s.num("send_date", 0)
+            },
+        )
+        o.bool("disable_notification", false)
+        o.bool("from_background", false)
+        o.bool("protect_content", false)
+        o.bool("allow_paid_broadcast", false)
+        o.num("paid_message_star_count", 0)
+        o.bool("update_order_of_installed_sticker_sets", false)
+        o.num("effect_id", 0)
+        o.int("sending_id", 0)
+        o.bool("only_preview", false)
+    }
+
+    /** The `proxy` constructor: server, port and the type variant, as one object. */
+    private fun proxyObject(proxy: TelegramProxy): TdJson.Obj = tdObject("proxy") {
+        it.str("server", proxy.host)
+        it.int("port", proxy.port)
+        it.obj("type", proxyType(proxy))
     }
 
     private fun proxyType(proxy: TelegramProxy): TdJson.Obj = when (proxy.type) {
@@ -487,8 +505,22 @@ class TdJsonTelegramClient(
         }
     }
 
+    /**
+     * Forces a fresh connection attempt.
+     *
+     * There is no `reconnect` function in the TDLib API - sending one is silently pointless.
+     * Dropping the network to `none` and restoring `other` is what actually makes the client
+     * tear the sockets down and dial again.
+     */
     override suspend fun reconnect() {
-        engine.send(TdRequestBuilder("reconnect"), allowError = true)
+        engine.send(
+            TdRequestBuilder("setNetworkType").obj("type", tdObject("networkTypeNone")),
+            allowError = true,
+        )
+        engine.send(
+            TdRequestBuilder("setNetworkType").obj("type", tdObject("networkTypeOther")),
+            allowError = true,
+        )
     }
 
     // ---------------------------------------------------------------------------------------
@@ -520,7 +552,25 @@ class TdJsonTelegramClient(
                 .str("title", label)
                 .bool("is_forum", false)
                 .bool("is_channel", false)
-                .str("description", ""),
+                .str("description", "")
+                // A storage channel is not tied to a place. TDLib still declares the field, and a
+                // null chatLocation is a null `location` inside it, so give it the origin.
+                .obj(
+                    "location",
+                    tdObject("chatLocation") { l ->
+                        l.obj(
+                            "location",
+                            tdObject("location") { loc ->
+                                loc.num("latitude", 0)
+                                loc.num("longitude", 0)
+                                loc.num("horizontal_accuracy", 0)
+                            },
+                        )
+                        l.str("address", "")
+                    },
+                )
+                .int("message_auto_delete_time", 0)
+                .bool("for_import", false),
             timeout = 90.seconds,
         )
         val chatId = created.longOrNull("id")
@@ -690,7 +740,10 @@ class TdJsonTelegramClient(
             TdRequestBuilder("editMessageCaption")
                 .num("chat_id", chatId)
                 .num("message_id", messageId)
-                .obj("caption", tdObject("formattedText") { it.str("text", caption) }),
+                .obj("caption", formattedText(caption))
+                // reply_markup is deliberately absent: null there means "leave the keyboard as it
+                // is", which is the intent when only the caption changes.
+                .bool("show_caption_above_media", false),
             allowError = true,
         )
     }
@@ -707,13 +760,20 @@ class TdJsonTelegramClient(
 
     override suspend fun linkPreview(url: String, withImage: Boolean): LinkMetadata? {
         val response = engine.send(
+            // The flat force_/prefer_ flags were replaced by a linkPreviewOptions object; the
+            // flat names now name nothing and TDLib ignored them.
             TdRequestBuilder("getLinkPreview")
-                .str("text", url)
-                .bool("force_small_media", !withImage)
-                .bool("force_large_media", withImage)
-                .bool("prefer_small_media", !withImage)
-                .bool("prefer_large_media", withImage)
-                .bool("show_above_text", false),
+                .obj("text", formattedText(url))
+                .obj(
+                    "link_preview_options",
+                    tdObject("linkPreviewOptions") { o ->
+                        o.bool("is_disabled", false)
+                        o.str("url", "")
+                        o.bool("force_small_media", !withImage)
+                        o.bool("force_large_media", withImage)
+                        o.bool("show_above_text", false)
+                    },
+                ),
             allowError = true,
         )
         if (response.typeName() == "error") return null
@@ -804,8 +864,7 @@ class TdJsonTelegramClient(
         for (fileId in downloadedFileIds.toList()) {
             engine.send(
                 TdRequestBuilder("deleteFile")
-                    .int("file_id", fileId)
-                    .bool("ignore_local", true),
+                    .int("file_id", fileId),
                 allowError = true,
             )
         }
@@ -816,8 +875,7 @@ class TdJsonTelegramClient(
         val fileId = resolveFileId(remoteFileId) ?: return
         engine.send(
             TdRequestBuilder("deleteFile")
-                .int("file_id", fileId)
-                .bool("ignore_local", true),
+                .int("file_id", fileId),
             allowError = true,
         )
         downloadedFileIds.remove(fileId)
@@ -894,6 +952,23 @@ class TdJsonTelegramClient(
             val response = engine.send(
                 TdRequestBuilder("sendMessage")
                     .num("chat_id", chatId)
+                    // Every one of these is read unconditionally by TDLib. `message_thread_id 0`
+                    // is its own spelling for "the chat itself", and message id 0 for reply_to
+                    // means "not a reply"; both used to arrive as null pointers.
+                    .obj(
+                        "topic_id",
+                        tdObject("messageTopicThread") { t -> t.num("message_thread_id", 0) },
+                    )
+                    .obj(
+                        "reply_to",
+                        tdObject("inputMessageReplyToMessage") { r ->
+                            r.num("message_id", 0)
+                            r.int("checklist_task_id", 0)
+                            r.str("poll_option_id", "")
+                        },
+                    )
+                    .obj("options", defaultSendOptions())
+                    // No reply_markup: null is the documented "no keyboard" value here.
                     .obj("input_message_content", content),
                 timeout = UPLOAD_TIMEOUT,
             )
@@ -1017,6 +1092,10 @@ class TdJsonTelegramClient(
 
     private companion object {
         const val TAG = "TdJsonTelegramClient"
+
+        /** TDLib answers with this when the database on disk was written under another key. */
+        const val WRONG_DATABASE_KEY_CODE = 401
+
         const val HEX_DIGITS = "0123456789abcdef"
         const val BASE64_ALPHABET =
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
