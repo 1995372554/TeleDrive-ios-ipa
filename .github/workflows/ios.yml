@@ -52,8 +52,8 @@ jobs:
         uses: actions/cache@v4
         with:
           path: native/tdjson
-          # Keyed on the pinned TDLib tag inside the script, so bumping the version rebuilds.
-          key: tdlib-1.8.0-ios-device-${{ runner.os }}
+          # Keyed on the pinned TDLib commit inside the script, so bumping it rebuilds.
+          key: tdlib-1.8.66-ios-device-${{ runner.os }}
 
       - name: Build TDLib for iOS device
         if: steps.tdlib-cache.outputs.cache-hit != 'true'
