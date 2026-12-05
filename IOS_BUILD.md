@@ -44,7 +44,7 @@ ignored when building for iOS 27 or later, at which point the shim should simply
    start, open **Actions -> ios -> Run workflow -> main**.
 
 3. **Wait.** About 60-90 minutes on the first run; most of it is TDLib compiling from source.
-   Later runs reuse the `tdlib-1.8.0-ios-device` cache and take a few minutes. Watch the log for
+   Later runs reuse the `tdlib-1.8.66-ios-device` cache and take a few minutes. Watch the log for
    the `Build tdjson` step - if TDLib fails, everything after it is meaningless.
 
 4. **Download.** On the finished run page, scroll to **Artifacts** and download
@@ -69,7 +69,7 @@ ignored when building for iOS 27 or later, at which point the shim should simply
 | `No Xcode 26 found` warning | runner image changed | build still works on the default Xcode; check the log for the actual version |
 | TDLib step fails on `appletvsimulator` | stale `xcode-select` | the workflow already points it at the newest Xcode; re-run |
 | `framework 'Shared' not found` | Gradle link step ran after Xcode | check the `Link framework` step passed before `xcodebuild` |
-| `-ltdjson` not found | TDLib cache restored without the library | delete the `tdlib-1.8.0-ios-device` cache in the Actions tab and re-run |
+| `-ltdjson` not found | TDLib cache restored without the library | delete the `tdlib-1.8.66-ios-device` cache in the Actions tab and re-run |
 | Installs, then crashes at launch | Kotlin/Native ObjC bridge mismatch | this tree has never been built; read the device console (`log stream`) and fix the Swift call it names |
 
 ## Building with ios-builder instead
@@ -152,7 +152,14 @@ keys together, which is the safe direction: no session database can outlive the 
   a binary. The Kotlin logic was type-checked and unit-tested, but Swift and linking are unverified
   until CI runs.
 - **Reduced feature set.** No backup scheduler, no trash, no gallery, no proxy UI.
-- **TDLib pin.** `scripts/build-tdlib-ios.sh` pins `v1.8.0`. Bumping it changes the wire format
-  TDLib speaks and may need `TdJsonTelegramClient` updates.
+- **TDLib pin.** `scripts/build-tdlib-ios.sh` pins commit `f0e9e88207a5d4dd3df78562de3b6c855c67de75`
+  (version 1.8.66). There is no `v1.8.66` tag - upstream stopped tagging at `v1.8.0` and only
+  bumps the version in `CMakeLists.txt`, so the commit is what the script checks out.
+  The reason for the pin: before 1.8.8 the database key had its own handshake
+  (`checkDatabaseEncryptionKey`) and TDLib first created a *plaintext* database, then converted
+  it in place with `sqlcipher_export('encrypted')`. That conversion answers 400 on this build,
+  so sign-in stalled before the phone number every time. From 1.8.8 the key travels inside
+  `setTdlibParameters` and both that function and the wait state are gone. Bumping again changes
+  the wire format and may need `TdJsonTelegramClient` updates.
 - **Room on iOS** is wired (`kspIos*`) but the reduced app does not open the database yet; the shell
   keeps its state in memory.
