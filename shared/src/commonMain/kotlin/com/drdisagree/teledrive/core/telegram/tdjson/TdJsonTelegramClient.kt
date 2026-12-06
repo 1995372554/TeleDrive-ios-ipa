@@ -24,6 +24,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -527,63 +528,197 @@ class TdJsonTelegramClient(
     // Chats
     // ---------------------------------------------------------------------------------------
 
-    override suspend fun listStorageChannels(knownChatIds: List<Long>): List<StorageChannel> =
-        knownChatIds.mapNotNull { chatId -> runCatching { storageChannel(chatId) }.getOrNull() }
+    /**
+     * Finds the drives of this account.
+     *
+     * [knownChatIds] is only a hint: it is the list the shell remembered, which is empty on a
+     * fresh install and stale when a drive was created on another device. The authoritative
+     * answer comes from Telegram itself, so the hint is merged with a server search and a scan of
+     * both chat lists. Without that, a drive created by the Android build is invisible here.
+     */
+    override suspend fun listStorageChannels(knownChatIds: List<Long>): List<StorageChannel> {
+        awaitAuthorized()
 
-    private suspend fun storageChannel(chatId: Long): StorageChannel {
-        val chat = engine.send(TdRequestBuilder("getChat").num("chat_id", chatId))
-        val title = chat.stringOrNull("title") ?: ""
-        val supergroupId = chat.objOrNull("type")?.longOrNull("supergroup_id")
-        val count = if (supergroupId != null) {
-            engine.send(
-                TdRequestBuilder("getSupergroupFullInfo")
-                    .num("supergroup_id", supergroupId),
+        val known = validateCandidates(knownChatIds.toSet())
+        val knownIds = known.map { it.chatId }.toHashSet()
+
+        val candidates = LinkedHashSet<Long>()
+        collectSearchResults(candidates)
+        // A drive is a channel the user owns. Telegram hides own channels without a username from
+        // the search index for a while after they are created, so the chat lists are needed too.
+        for (chatList in listOf("chatListMain", "chatListArchive")) {
+            loadEveryChat(chatList)
+            val listed = engine.send(
+                TdRequestBuilder("getChats")
+                    .obj("chat_list", tdObject(chatList))
+                    .int("limit", CHAT_LIST_LIMIT),
                 allowError = true,
-            ).intOrNull("message_count") ?: 0
-        } else {
-            0
+            )
+            listed.arrayOrNull("chat_ids")?.items?.forEach { id ->
+                id.asLong()?.let { candidates.add(it) }
+            }
         }
-        return StorageChannel(chatId = chatId, title = title, documentCount = count)
+
+        val discovered = validateCandidates(candidates.filterNot { it in knownIds }.toSet())
+        val all = (known + discovered).sortedByDescending { it.documentCount }
+        SafeLog.d(TAG, "Drives: ${all.size} found, ${known.size} already known")
+        return all
     }
 
+    /** Server search first: it answers before the local chat list has synced after sign in. */
+    private suspend fun collectSearchResults(into: MutableSet<Long>) {
+        for (type in listOf("searchChatsOnServer", "searchChats")) {
+            val found = engine.send(
+                TdRequestBuilder(type)
+                    .str("query", STORAGE_TITLE)
+                    .raw("type_filter", TdJson.Null)
+                    .int("limit", CHAT_SEARCH_LIMIT),
+                allowError = true,
+            )
+            if (found.typeName() == "error") {
+                SafeLog.d(TAG, "$type failed: " + (found.stringOrNull("message") ?: "?"))
+                continue
+            }
+            found.arrayOrNull("chat_ids")?.items?.forEach { id -> id.asLong()?.let { into.add(it) } }
+        }
+    }
+
+    /**
+     * TDLib loads a chat list page by page and answers 404 once the list is exhausted, so each
+     * page needs a moment to arrive before the next request.
+     */
+    private suspend fun loadEveryChat(chatList: String) {
+        var page = 0
+        while (page < MAX_CHAT_LIST_PAGES) {
+            page++
+            val loaded = engine.send(
+                TdRequestBuilder("loadChats")
+                    .obj("chat_list", tdObject(chatList))
+                    .int("limit", CHAT_LIST_PAGE),
+                allowError = true,
+            )
+            if (loaded.typeName() == "error") return
+            delay(CHAT_LIST_SETTLE_MS)
+        }
+    }
+
+    /** Only an own private channel carrying the drive title counts as a drive. */
+    private suspend fun validateCandidates(candidates: Set<Long>): List<StorageChannel> =
+        candidates.mapNotNull { chatId ->
+            runCatching { channelOf(chatId) }.getOrNull()
+        }
+
+    private suspend fun channelOf(chatId: Long): StorageChannel? {
+        val chat = engine.send(
+            TdRequestBuilder("getChat").num("chat_id", chatId),
+            allowError = true,
+        )
+        if (chat.typeName() == "error") return null
+        val title = chat.stringOrNull("title") ?: return null
+        val type = chat.objOrNull("type") ?: return null
+        if (type.typeName() != "chatTypeSupergroup") return null
+        val isChannel = type.boolOrNull("is_channel") ?: false
+        if (!isChannel || !isDriveTitle(title)) return null
+        val supergroupId = type.longOrNull("supergroup_id") ?: return null
+        if (!isOwnPrivateChannel(supergroupId)) return null
+        val photo = chat.objOrNull("photo")
+            ?.objOrNull("small")
+            ?.objOrNull("local")
+            ?.stringOrNull("path")
+            ?.takeIf { it.isNotEmpty() }
+        return StorageChannel(
+            chatId = chatId,
+            title = title,
+            documentCount = documentCount(chatId),
+            photoPath = photo,
+        )
+    }
+
+    /** A drive is a channel this account created and never published a username on. */
+    private suspend fun isOwnPrivateChannel(supergroupId: Long): Boolean {
+        val supergroup = engine.send(
+            TdRequestBuilder("getSupergroup").num("supergroup_id", supergroupId),
+            allowError = true,
+        )
+        if (supergroup.typeName() == "error") return false
+        val status = supergroup.objOrNull("status")?.typeName()
+        if (status != "chatMemberStatusCreator") return false
+        val usernames = supergroup.objOrNull("usernames")
+            ?.arrayOrNull("active_usernames")
+            ?.items
+            .orEmpty()
+        return usernames.isEmpty()
+    }
+
+    /**
+     * User files only.
+     *
+     * `getSupergroupFullInfo` carries no message count, so the count has to come from a document
+     * search. The bookkeeping documents the client stores inside the drive are not user files and
+     * are subtracted.
+     */
+    private suspend fun documentCount(chatId: Long): Int {
+        val total = documentCount(chatId, "")
+        if (total == 0) return 0
+        var internal = 0
+        for (name in INTERNAL_DOCUMENT_NAMES) internal += documentCount(chatId, name)
+        return (total - internal).coerceAtLeast(0)
+    }
+
+    private suspend fun documentCount(chatId: Long, query: String): Int {
+        val found = engine.send(
+            TdRequestBuilder("searchChatMessages")
+                .num("chat_id", chatId)
+                .raw("topic_id", TdJson.Null)
+                .str("query", query)
+                .raw("sender_id", TdJson.Null)
+                .num("from_message_id", 0)
+                .int("offset", 0)
+                .int("limit", 1)
+                .obj("filter", tdObject("searchMessagesFilterDocument")),
+            allowError = true,
+            timeout = 45.seconds,
+        )
+        if (found.typeName() == "error") return 0
+        return found.intOrNull("total_count") ?: 0
+    }
+
+    /**
+     * Creates a private broadcast channel.
+     *
+     * `is_channel` must be true: a drive is a channel, and a plain supergroup is rejected later by
+     * every ownership check. `location` stays absent - Telegram validates it and answers
+     * `ADDRESS_INVALID` for the placeholder coordinates. The description carries the marker the
+     * other platforms of this app look for, which is what makes a drive created on Android appear
+     * here and the other way round.
+     */
     override suspend fun createStorageChannel(label: String): StorageChannel {
+        awaitAuthorized()
+        val title = driveTitle(label)
         val created = engine.send(
             TdRequestBuilder("createNewSupergroupChat")
-                .str("title", label)
+                .str("title", title)
                 .bool("is_forum", false)
-                .bool("is_channel", false)
-                .str("description", "")
-                // A storage channel is not tied to a place. TDLib still declares the field, and a
-                // null chatLocation is a null `location` inside it, so give it the origin.
-                .obj(
-                    "location",
-                    tdObject("chatLocation") { l ->
-                        l.obj(
-                            "location",
-                            tdObject("location") { loc ->
-                                loc.num("latitude", 0)
-                                loc.num("longitude", 0)
-                                loc.num("horizontal_accuracy", 0)
-                            },
-                        )
-                        l.str("address", "")
-                    },
-                )
+                .bool("is_channel", true)
+                .str("description", STORAGE_MARKER)
+                .raw("location", TdJson.Null)
                 .int("message_auto_delete_time", 0)
                 .bool("for_import", false),
             timeout = 90.seconds,
         )
         val chatId = created.longOrNull("id")
-            ?: throw TelegramException(-1, "createNewSupergroupChat returned no chat id")
-        return StorageChannel(chatId = chatId, title = label, documentCount = 0)
+            ?: throw TelegramException(-1, "Telegram did not return the new drive")
+        SafeLog.d(TAG, "Created drive $chatId")
+        return StorageChannel(chatId = chatId, title = title, documentCount = 0)
     }
 
     override suspend fun renameStorageChannel(chatId: Long, label: String): String {
+        val title = driveTitle(label)
         engine.send(
-            TdRequestBuilder("setChatTitle").num("chat_id", chatId).str("title", label),
+            TdRequestBuilder("setChatTitle").num("chat_id", chatId).str("title", title),
             allowError = true,
         )
-        return label
+        return title
     }
 
     override suspend fun deleteStorageChannel(chatId: Long) {
@@ -604,6 +739,12 @@ class TdJsonTelegramClient(
         val chat = runCatching {
             engine.send(TdRequestBuilder("getChat").num("chat_id", chatId))
         }.getOrNull() ?: return null
+        chat.objOrNull("photo")
+            ?.objOrNull("small")
+            ?.objOrNull("local")
+            ?.stringOrNull("path")
+            ?.takeIf { it.isNotEmpty() }
+            ?.let { return it }
         val fileId = chat.objOrNull("photo")
             ?.objOrNull("small")
             ?.intOrNull("id")
@@ -611,11 +752,165 @@ class TdJsonTelegramClient(
         return downloadAndWait(fileId, PREVIEW_PRIORITY)
     }
 
+    /**
+     * Returns the drive to write into, creating one only when the account really has none.
+     *
+     * Retried because a freshly signed-in client knows nothing yet: the first searches come back
+     * empty and a drive created a moment ago is still propagating. Creating a drive on every miss
+     * is what leaves duplicate channels behind, so the discovery gets several attempts first.
+     */
     override suspend fun ensureStorageChat(knownChatId: Long?): Long {
-        if (knownChatId != null && knownChatId != 0L && chatExists(knownChatId) == true) {
-            return knownChatId
+        val known = if (knownChatId != null && knownChatId != 0L) knownChatId else null
+        if (known != null && isStorageChat(known)) return known
+        repeat(DISCOVERY_ATTEMPTS) { attempt ->
+            findStorageChat()?.let { return it }
+            if (attempt < DISCOVERY_ATTEMPTS - 1) delay(DISCOVERY_RETRY_MS)
         }
-        return createStorageChannel(DEFAULT_CHANNEL_TITLE).chatId
+        return createStorageChannel(STORAGE_TITLE).chatId
+    }
+
+    private suspend fun findStorageChat(): Long? {
+        val candidates = LinkedHashSet<Long>()
+        collectSearchResults(candidates)
+        matchStorageChat(candidates)?.let { return it }
+        for (chatList in listOf("chatListMain", "chatListArchive")) {
+            loadEveryChat(chatList)
+            val listed = engine.send(
+                TdRequestBuilder("getChats")
+                    .obj("chat_list", tdObject(chatList))
+                    .int("limit", CHAT_LIST_LIMIT),
+                allowError = true,
+            )
+            listed.arrayOrNull("chat_ids")?.items?.forEach { id ->
+                id.asLong()?.let { candidates.add(it) }
+            }
+        }
+        SafeLog.d(TAG, "Drive scan looked at ${candidates.size} chats")
+        return matchStorageChat(candidates) ?: adoptStorageChat(candidates)
+    }
+
+    /**
+     * The stored id may be outdated or belong to a channel this account cannot write into, so a
+     * remembered drive is re-checked before it is trusted.
+     */
+    private suspend fun isStorageChat(chatId: Long): Boolean = runCatching {
+        val chat = engine.send(
+            TdRequestBuilder("getChat").num("chat_id", chatId),
+            allowError = true,
+        )
+        if (chat.typeName() == "error") return@runCatching false
+        val type = chat.objOrNull("type") ?: return@runCatching false
+        if (type.typeName() != "chatTypeSupergroup") return@runCatching false
+        if (type.boolOrNull("is_channel") != true) return@runCatching false
+        val supergroupId = type.longOrNull("supergroup_id") ?: return@runCatching false
+        val full = engine.send(
+            TdRequestBuilder("getSupergroupFullInfo").num("supergroup_id", supergroupId),
+            allowError = true,
+        )
+        val description = full.stringOrNull("description").orEmpty()
+        if (description.contains(STORAGE_MARKER)) return@runCatching true
+        if (!isDriveTitle(chat.stringOrNull("title").orEmpty())) return@runCatching false
+        if (!isOwnPrivateChannel(supergroupId)) return@runCatching false
+        // Written by an older build of this app that did not stamp its description yet.
+        writeMarker(chatId, description)
+        true
+    }.getOrDefault(false)
+
+    /**
+     * Title first so that only a handful of full-info requests are sent; checking every known chat
+     * would trip the flood limit.
+     */
+    private suspend fun matchStorageChat(chatIds: Collection<Long>): Long? {
+        val titled = chatIds.mapNotNull { chatId ->
+            runCatching {
+                val chat = engine.send(
+                    TdRequestBuilder("getChat").num("chat_id", chatId),
+                    allowError = true,
+                )
+                if (chat.typeName() == "error") return@runCatching null
+                val type = chat.objOrNull("type") ?: return@runCatching null
+                if (type.typeName() != "chatTypeSupergroup") return@runCatching null
+                if (type.boolOrNull("is_channel") != true) return@runCatching null
+                if (!isDriveTitle(chat.stringOrNull("title").orEmpty())) return@runCatching null
+                chatId to (type.longOrNull("supergroup_id") ?: return@runCatching null)
+            }.getOrNull()
+        }
+        if (titled.isEmpty()) return null
+        SafeLog.d(TAG, "Found ${titled.size} channels named like a drive")
+
+        val marked = titled.filter { (_, supergroupId) -> hasStorageMarker(supergroupId) }
+        val usable = marked.ifEmpty {
+            titled.filter { (_, supergroupId) -> isOwnPrivateChannel(supergroupId) }
+        }
+        val chosen = usable.minByOrNull { it.second } ?: return null
+        if (marked.isEmpty()) {
+            val full = engine.send(
+                TdRequestBuilder("getSupergroupFullInfo").num("supergroup_id", chosen.second),
+                allowError = true,
+            )
+            writeMarker(chosen.first, full.stringOrNull("description").orEmpty())
+        }
+        return chosen.first
+    }
+
+    private suspend fun hasStorageMarker(supergroupId: Long): Boolean = runCatching {
+        engine.send(
+            TdRequestBuilder("getSupergroupFullInfo").num("supergroup_id", supergroupId),
+            allowError = true,
+        ).stringOrNull("description").orEmpty().contains(STORAGE_MARKER)
+    }.getOrDefault(false)
+
+    /** Any own private channel with the drive title is adopted, even without the marker. */
+    private suspend fun adoptStorageChat(chatIds: Collection<Long>): Long? {
+        for (chatId in chatIds) {
+            val adopted = runCatching {
+                val chat = engine.send(
+                    TdRequestBuilder("getChat").num("chat_id", chatId),
+                    allowError = true,
+                )
+                if (chat.typeName() == "error") return@runCatching null
+                if (!isDriveTitle(chat.stringOrNull("title").orEmpty())) return@runCatching null
+                val type = chat.objOrNull("type") ?: return@runCatching null
+                if (type.typeName() != "chatTypeSupergroup") return@runCatching null
+                if (type.boolOrNull("is_channel") != true) return@runCatching null
+                val supergroupId = type.longOrNull("supergroup_id") ?: return@runCatching null
+                if (!isOwnPrivateChannel(supergroupId)) return@runCatching null
+                writeMarker(chatId, "")
+                chatId
+            }.getOrNull()
+            if (adopted != null) return adopted
+        }
+        return null
+    }
+
+    private suspend fun writeMarker(chatId: Long, description: String) {
+        if (description.contains(STORAGE_MARKER)) return
+        val updated = if (description.isEmpty()) {
+            STORAGE_MARKER
+        } else {
+            description + MARKER_SEPARATOR + STORAGE_MARKER
+        }
+        engine.send(
+            TdRequestBuilder("setChatDescription").num("chat_id", chatId).str("description", updated),
+            allowError = true,
+        )
+        SafeLog.d(TAG, "Stamped drive marker on $chatId")
+    }
+
+    private fun driveTitle(label: String): String {
+        val trimmed = label.trim()
+            .removePrefix(STORAGE_TITLE)
+            .trim()
+            .take(MAX_LABEL_LENGTH)
+        return if (trimmed.isEmpty()) STORAGE_TITLE else "$STORAGE_TITLE $trimmed"
+    }
+
+    private fun isDriveTitle(title: String): Boolean =
+        title == STORAGE_TITLE || title.startsWith("$STORAGE_TITLE ")
+
+    private suspend fun awaitAuthorized() {
+        if (_authState.value == TelegramAuthState.Ready) return
+        withTimeoutOrNull(AUTH_WAIT) { authState.first { it == TelegramAuthState.Ready } }
     }
 
     override suspend fun openChat(chatId: Long) {
@@ -1104,7 +1399,31 @@ class TdJsonTelegramClient(
         const val STREAM_PRIORITY = 16
         const val POLL_INTERVAL_MS = 250L
         const val DOWNLOAD_TIMEOUT_MS = 300_000L
-        const val DEFAULT_CHANNEL_TITLE = "TeleDrive"
+        /** Title every drive of this account carries; the app finds drives by it. */
+        const val STORAGE_TITLE = "TeleDrive"
+
+        /**
+         * Stamped into a drive's description so that the Android, desktop and iOS builds all
+         * recognise the same channel as a drive.
+         */
+        const val STORAGE_MARKER = "#teledrive-storage"
+
+        const val MARKER_SEPARATOR = "\n"
+
+        /** Bookkeeping documents the client stores inside a drive; they are not user files. */
+        val INTERNAL_DOCUMENT_NAMES = listOf("teledrive.folders.json", "teledrive.keybackup")
+
+        const val CHAT_SEARCH_LIMIT = 50
+        const val CHAT_LIST_LIMIT = 1_000
+        const val CHAT_LIST_PAGE = 100
+        const val MAX_CHAT_LIST_PAGES = 50
+        const val CHAT_LIST_SETTLE_MS = 150L
+        const val DISCOVERY_ATTEMPTS = 8
+        const val DISCOVERY_RETRY_MS = 1_500L
+        const val MAX_LABEL_LENGTH = 48
+
+        /** How long a drive request waits for the sign-in to finish. */
+        val AUTH_WAIT: Duration = 30.seconds
         val UPLOAD_TIMEOUT: Duration = 1800.seconds
     }
 }
