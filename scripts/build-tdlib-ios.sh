@@ -56,6 +56,10 @@ if [ ! -d "$TD/.git" ]; then
     git remote add origin https://github.com/tdlib/td.git
     git fetch --depth 1 origin "$TDLIB_COMMIT"
     git checkout --quiet FETCH_HEAD
+    # Printed so a CI log states which sources were built. A run once reported success
+    # while shipping an archive from the previous pin; the revision in the log is what
+    # made that visible after the fact.
+    echo "--- TDLib sources at $(git rev-parse HEAD) ---"
   )
 fi
 
@@ -226,3 +230,22 @@ for symbol in td_create_client_id SSL_CTX_new; do
   fi
 done
 rm -f "$NM_OUT"
+
+# The two guards above pass for any TDLib, because both symbols exist in every
+# version. What differs is the tl schema, and that is what decides the request
+# shape: 1.8.0 declares the tdlibParameters object type and takes one nested
+# `parameters` field, while 1.8.8 removed the type and made the fields flat with
+# database_encryption_key inline. The client sends the flat form, so an archive
+# that still carries the old type cannot work - it fails on the device with
+# "Parameters aren't specified" and leaves sign-in on Starting. That exact
+# mismatch shipped once because these guards only proved the files existed;
+# check the schema so a stale archive fails here instead of on the phone.
+OLD_HITS=$(strings "$OUT/lib/libtdjson.a" | grep -c 'tdlibParameters' || true)
+NEW_HITS=$(strings "$OUT/lib/libtdjson.a" | grep -c 'database_encryption_key' || true)
+echo "schema probe: tdlibParameters=$OLD_HITS database_encryption_key=$NEW_HITS"
+if [ "$OLD_HITS" != "0" ] || [ "$NEW_HITS" = "0" ]; then
+  echo "merged archive is not TDLib $TDLIB_VERSION ($TDLIB_COMMIT)" >&2
+  echo "expected no tdlibParameters type and a database_encryption_key field" >&2
+  exit 6
+fi
+echo "ok: schema is post-1.8.8 (flat setTdlibParameters)"
