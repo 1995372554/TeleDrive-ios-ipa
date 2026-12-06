@@ -52,8 +52,13 @@ jobs:
         uses: actions/cache@v4
         with:
           path: native/tdjson
-          # Keyed on the pinned TDLib commit inside the script, so bumping it rebuilds.
-          key: tdlib-1.8.66-ios-device-${{ runner.os }}
+          # Derived from the script's bytes, not from a version string typed here. The
+          # version lives in build-tdlib-ios.sh, and when the two were maintained
+          # separately a run that still pinned 1.8.0 stored its output under the
+          # 1.8.66 key; every later run then restored that archive, skipped the
+          # build, and shipped a binary that rejects the flat 1.8.66 request with
+          # "Parameters aren't specified". Hashing the script makes that impossible.
+          key: tdlib-${{ hashFiles('scripts/build-tdlib-ios.sh') }}-${{ runner.os }}
 
       - name: Build TDLib for iOS device
         if: steps.tdlib-cache.outputs.cache-hit != 'true'
@@ -67,6 +72,20 @@ jobs:
           test -f native/tdjson/lib/libtdjson.a || { echo "libtdjson.a missing"; exit 1; }
           test -f native/tdjson/include/td/telegram/td_json_client.h || { echo "headers missing"; exit 1; }
           lipo -info native/tdjson/lib/libtdjson.a
+
+          # Prove which TDLib this is. 1.8.0 defines the tdlibParameters object type and
+          # takes a single nested `parameters` field; 1.8.8 removed the type and made
+          # the fields flat. The client sends the flat form, so an archive that still
+          # carries the type can only fail at runtime, on the device, with
+          # "Parameters aren't specified" and a sign-in screen stuck on Starting.
+          OLD_HITS=$(strings native/tdjson/lib/libtdjson.a | grep -c 'tdlibParameters' || true)
+          NEW_HITS=$(strings native/tdjson/lib/libtdjson.a | grep -c 'database_encryption_key' || true)
+          echo "tdlibParameters=$OLD_HITS database_encryption_key=$NEW_HITS"
+          if [ "$OLD_HITS" != "0" ] || [ "$NEW_HITS" = "0" ]; then
+            echo "archive is the wrong TDLib: expected 1.8.66 (flat fields, key inline)" >&2
+            echo "scripts/build-tdlib-ios.sh pins 1.8.66; the cached or built archive is stale" >&2
+            exit 1
+          fi
 
       - name: Build Kotlin framework
         run: bash ./gradlew :shared:linkReleaseFrameworkIosArm64 --stacktrace
