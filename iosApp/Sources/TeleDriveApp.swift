@@ -104,9 +104,7 @@ final class AppModel: ObservableObject {
             // list from coming back empty after a restart.
             let restored = loadDriveIds()
             driveIds = restored
-            if !restored.isEmpty {
-                refreshDrives()
-            }
+            refreshDrives()
         } catch {
             lastError = error.localizedDescription
         }
@@ -153,11 +151,23 @@ final class AppModel: ObservableObject {
     // ---- drives and files -----------------------------------------------------------------
 
     func refreshDrives() {
+        // Passes the remembered ids as a hint and still searches, so a drive created on another
+        // platform shows up even though this install has never seen its chat id.
         // Kotlin's List<Long> bridges as [KotlinLong]; [Int64] is not accepted implicitly.
         let chatIds: [KotlinLong] = driveIds.map { KotlinLong(value: $0) }
         facade?.refreshDrives(chatIds: chatIds, onResult: { [weak self] message in
             if let message { self?.lastError = message }
         })
+    }
+
+    /// Keeps the stored ids in step with what discovery actually found.
+    ///
+    /// The id list is only an accelerator: discovery searches Telegram and works without it, so
+    /// this records the result rather than gating it.
+    func rememberDrives(_ ids: [Int64]) {
+        guard ids != driveIds else { return }
+        driveIds = ids
+        saveDriveIds()
     }
 
     /// Pages one drive. `fromMessageId` 0 starts from the newest message.
@@ -254,7 +264,10 @@ final class AppModel: ObservableObject {
         }
 
         func onDrivesChanged(drives: [DriveSnapshot]) {
-            Task { @MainActor in model?.drives = drives }
+            Task { @MainActor in
+                model?.drives = drives
+                model?.rememberDrives(drives.map { $0.chatId })
+            }
         }
 
         func onDownloadsChanged(downloads: [DownloadSnapshot]) {
