@@ -273,6 +273,21 @@ private struct CredentialFormView: View {
                     Button("Resend the code") { model.resendCode() }
                 }
             }
+            // Without this the sign-in flow was one-way: each step replaces the previous screen
+            // (the switch in RootView swaps the root view, so there is nothing for the system
+            // back gesture to pop), and a wrong number or a wrong API pair left the user with no
+            // way to correct it. Going back restarts the handshake on a fresh TDLib instance
+            // rather than destroying it, so a session that is already authorised still comes
+            // straight back and nothing on disk is lost.
+            Section {
+                Button(busy ? "Going back…" : "Back") {
+                    busy = true
+                    error = nil
+                    model.restart()
+                    busy = false
+                }
+                .disabled(busy)
+            }
         }
         .navigationTitle(title)
     }

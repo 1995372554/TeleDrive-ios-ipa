@@ -1,4 +1,4 @@
-package com.drdisagree.teledrive.core.telegram.tdjson
+﻿package com.drdisagree.teledrive.core.telegram.tdjson
 
 import com.drdisagree.teledrive.core.common.SafeLog
 import com.drdisagree.teledrive.core.telegram.CodeDeliveryChannel
@@ -340,9 +340,38 @@ class TdJsonTelegramClient(
         )
     }
 
+    /**
+     * Puts sign-in back to its first step without losing the session.
+     *
+     * `destroy` alone was the whole implementation, and it left the app unable to go back: TDLib
+     * tears the instance down, a fresh one asks for its parameters, and because nothing sent them
+     * again every later attempt sat in `authorizationStateWaitTdlibParameters` - the "Starting"
+     * screen with no way forward and no way back. Signing out and signing in again is what makes
+     * this a *restart*: it re-drives the same handshake [start] and [sendTdlibParameters] run at
+     * launch, on a new client id, over the database that is already on disk. A stored session is
+     * therefore restored rather than thrown away, and the user lands either at the code prompt or
+     * straight back in ready state.
+     */
     override suspend fun restartAuthentication() {
-        engine.send(TdRequestBuilder("destroy"), timeout = 20.seconds, allowError = true)
-        _authState.value = TelegramAuthState.Uninitialized
+        val creds = credentials
+        if (creds == null) {
+            SafeLog.w(TAG, "restart requested before any credentials were bound")
+            _authState.value = TelegramAuthState.Uninitialized
+            return
+        }
+        SafeLog.d(TAG, "restarting authentication on a fresh TDLib instance")
+        // close() waits for authorizationStateClosed and for the receive loop to unwind, so the
+        // old instance has released td.binlog by the time restart() creates the next one.
+        engine.close()
+        delay(RESTART_SETTLE_MS)
+        parametersSent = false
+        started = false
+        engine.restart()
+        start(creds)
+        // start() only starts the loops; the parameters go out here as well because a session
+        // database that still holds its authorization state answers waitTdlibParameters before
+        // this coroutine resumes, and that path already sends them - the guard is idempotent.
+        sendTdlibParameters()
     }
 
     override suspend fun submitEmailAddress(email: String) {
@@ -465,18 +494,16 @@ class TdJsonTelegramClient(
 
     /** messageSendOptions with every flag at its default: a plain, immediate, unthreaded send. */
     private fun defaultSendOptions(): TdJson.Obj = tdObject("messageSendOptions") { o ->
-        o.obj(
-            "suggested_post_info",
-            tdObject("inputSuggestedPostInfo") { s ->
-                s.num("send_date", 0)
-            },
-        )
+        // Both are optional objects; an invented inputSuggestedPostInfo made TDLib validate a
+        // suggested post that was never requested.
+        o.raw("suggested_post_info", TdJson.Null)
         o.bool("disable_notification", false)
         o.bool("from_background", false)
         o.bool("protect_content", false)
         o.bool("allow_paid_broadcast", false)
         o.num("paid_message_star_count", 0)
         o.bool("update_order_of_installed_sticker_sets", false)
+        o.raw("scheduling_state", TdJson.Null)
         o.num("effect_id", 0)
         o.int("sending_id", 0)
         o.bool("only_preview", false)
@@ -618,9 +645,15 @@ class TdJsonTelegramClient(
         val type = chat.objOrNull("type") ?: return null
         if (type.typeName() != "chatTypeSupergroup") return null
         val isChannel = type.boolOrNull("is_channel") ?: false
-        if (!isChannel || !isDriveTitle(title)) return null
+        if (!isChannel) return null
         val supergroupId = type.longOrNull("supergroup_id") ?: return null
+        // A marker is written by this app and by the desktop client, so a drive stays
+        // recognised after its channel is renamed. Only unmarked channels must still carry
+        // the drive title.
+        val marked = hasStorageMarker(supergroupId)
+        if (!marked && !isDriveTitle(title)) return null
         if (!isOwnPrivateChannel(supergroupId)) return null
+        if (!marked) writeMarker(chatId, "")
         val photo = chat.objOrNull("photo")
             ?.objOrNull("small")
             ?.objOrNull("local")
@@ -936,22 +969,62 @@ class TdJsonTelegramClient(
         fromMessageId: Long,
         limit: Int,
     ): RemoteDocumentPage {
-        val response = engine.send(
-            TdRequestBuilder("getChatHistory")
+        // Search rather than getChatHistory. History answers out of TDLib's local cache, which a
+        // session that has just signed in does not have yet - the drive then renders as empty
+        // even though the channel is full of files, which reads as "my data is gone". The desktop
+        // client searches for the same reason.
+        if (fromMessageId == 0L) {
+            runCatching { openChat(chatId) }
+        }
+        var messages = searchDocuments(chatId, fromMessageId, limit)
+        var attempt = 0
+        while (fromMessageId == 0L && messages.isEmpty() && attempt < HISTORY_ATTEMPTS) {
+            // A channel created on another device finishes indexing its messages a few seconds
+            // after sign-in. Retrying is cheaper than showing "Empty drive" to somebody whose
+            // files are all still there.
+            attempt++
+            SafeLog.d(TAG, "No messages yet for $chatId (attempt $attempt); retrying")
+            delay(HISTORY_RETRY_MS)
+            messages = searchDocuments(chatId, fromMessageId, limit)
+        }
+        val documents = messages.mapNotNull { toRemoteDocument(chatId, it) }
+        val oldest = messages.lastOrNull()?.longOrNull("id") ?: 0L
+        SafeLog.d(
+            TAG,
+            "Page from=$fromMessageId messages=${messages.size} mapped=${documents.size} next=$oldest",
+        )
+        return RemoteDocumentPage(
+            documents = documents,
+            nextFromMessageId = if (messages.size < limit) 0L else oldest,
+        )
+    }
+
+    /** One server-side page of document messages; empty on any error rather than throwing. */
+    private suspend fun searchDocuments(
+        chatId: Long,
+        fromMessageId: Long,
+        limit: Int,
+    ): List<TdJson.Obj> {
+        val found = engine.send(
+            TdRequestBuilder("searchChatMessages")
                 .num("chat_id", chatId)
+                // topic_id, sender_id and filter are nullable; the server-side document filter is
+                // still worth setting so a text-only channel costs one empty page, not 50.
+                .raw("topic_id", TdJson.Null)
+                .str("query", "")
+                .raw("sender_id", TdJson.Null)
                 .num("from_message_id", fromMessageId)
                 .int("offset", 0)
                 .int("limit", limit)
-                .bool("only_local", false),
+                .obj("filter", tdObject("searchMessagesFilterDocument")),
+            allowError = true,
             timeout = 90.seconds,
         )
-        val messages = response.arrayOrNull("messages")?.asObjects() ?: emptyList()
-        val documents = messages.mapNotNull { toRemoteDocument(chatId, it) }
-        val next = messages.lastOrNull()?.longOrNull("id") ?: 0L
-        return RemoteDocumentPage(
-            documents = documents,
-            nextFromMessageId = if (messages.size < limit) 0L else next,
-        )
+        if (found.typeName() == "error") {
+            SafeLog.w(TAG, "searchChatMessages failed: " + (found.stringOrNull("message") ?: "?"))
+            return emptyList()
+        }
+        return found.arrayOrNull("messages")?.asObjects() ?: emptyList()
     }
 
     override suspend fun getDocument(chatId: Long, messageId: Long): RemoteDocument? {
@@ -1226,18 +1299,42 @@ class TdJsonTelegramClient(
         val localFileId = resolveLocalFileId(localPath)
         trySend(TelegramUploadEvent.Started(localFileId.toLong()))
 
+        // `inputMessageDocument.document` is an inputDocument, not an InputFile: it wraps the
+        // file together with its thumbnail and the content-type-detection flag. Handing it an
+        // inputFileLocal directly is a type mismatch, and TDLib rejects the whole sendMessage -
+        // which on the device looked like "upload does nothing". `formattedText.entities` is a
+        // required vector and has to be present even when empty.
         val content = tdObject("inputMessageDocument") {
-            it.obj("document", tdObject("inputFileLocal") { b -> b.str("path", localPath) })
-            it.obj("caption", tdObject("formattedText") { b -> b.str("text", caption) })
-            it.bool("disable_content_type_detection", false)
+            it.obj(
+                "document",
+                tdObject("inputDocument") { d ->
+                    d.obj("document", tdObject("inputFileLocal") { b -> b.str("path", localPath) })
+                    // An inputThumbnail needs width and height; without them the preview is left
+                    // out rather than guessed. TDLib makes its own for images and video anyway.
+                    d.raw("thumbnail", TdJson.Null)
+                    d.bool("disable_content_type_detection", fileName.isEmpty())
+                },
+            )
+            it.obj(
+                "caption",
+                tdObject("formattedText") { b ->
+                    b.str("text", caption)
+                    b.raw("entities", TdJson.Arr(emptyList()))
+                },
+            )
         }
+        // TDLib derives the file name and MIME type from the path, so the two arguments are
+        // informational; keeping them named here documents what the caller already resolved.
+        if (fileName.isNotEmpty()) SafeLog.d(TAG, "Uploading $fileName as $mimeType")
 
         val watcher = scope.launch {
             fileUpdates.collect { update ->
                 val file = update.objOrNull("file") ?: return@collect
                 if (file.intOrNull("id") != localFileId) return@collect
-                val local = file.objOrNull("local") ?: return@collect
-                val transmitted = local.longOrNull("downloaded_prefix_size") ?: 0L
+                // An outbound transfer reports its byte count on the remote half; the local
+                // half only advances when the file is being read back from disk.
+                val remoteFile = file.objOrNull("remote") ?: return@collect
+                val transmitted = remoteFile.longOrNull("uploaded_size") ?: 0L
                 val total = file.longOrNull("size") ?: 0L
                 trySend(TelegramUploadEvent.Progress(transmitted, total))
             }
@@ -1247,30 +1344,24 @@ class TdJsonTelegramClient(
             val response = engine.send(
                 TdRequestBuilder("sendMessage")
                     .num("chat_id", chatId)
-                    // Every one of these is read unconditionally by TDLib. `message_thread_id 0`
-                    // is its own spelling for "the chat itself", and message id 0 for reply_to
-                    // means "not a reply"; both used to arrive as null pointers.
-                    .obj(
-                        "topic_id",
-                        tdObject("messageTopicThread") { t -> t.num("message_thread_id", 0) },
-                    )
-                    .obj(
-                        "reply_to",
-                        tdObject("inputMessageReplyToMessage") { r ->
-                            r.num("message_id", 0)
-                            r.int("checklist_task_id", 0)
-                            r.str("poll_option_id", "")
-                        },
-                    )
+                    // topic_id, reply_to and reply_markup are nullable in the schema; the desktop
+                    // client passes null for all three. Fabricating a messageTopicThread or a
+                    // reply-to id made TDLib validate fields that never should have been set.
+                    .raw("topic_id", TdJson.Null)
+                    .raw("reply_to", TdJson.Null)
                     .obj("options", defaultSendOptions())
-                    // No reply_markup: null is the documented "no keyboard" value here.
+                    .raw("reply_markup", TdJson.Null)
                     .obj("input_message_content", content),
                 timeout = UPLOAD_TIMEOUT,
             )
             @Suppress("UNUSED_VARIABLE") val unusedName = fileName
             @Suppress("UNUSED_VARIABLE") val unusedMime = mimeType
             @Suppress("UNUSED_VARIABLE") val unusedThumb = thumbnailPath
-            val message = response.objOrNull("message")
+            // sendMessage answers with a `message` object itself, not a wrapper around one.
+            // Reading only response["message"] therefore always failed, so every upload reported
+            // "sendMessage returned no message" even when Telegram stored the file.
+            val message = (response as? TdJson.Obj)?.takeIf { it.typeName() == "message" }
+                ?: response.objOrNull("message")
                 ?: throw TelegramException(-1, "sendMessage returned no message")
             val document = toRemoteDocument(chatId, message)
                 ?: throw TelegramException(-1, "sendMessage returned no document")
@@ -1369,15 +1460,30 @@ class TdJsonTelegramClient(
         return response.stringOrNull("text")?.takeIf { it.isNotEmpty() }
     }
 
-    /** Registers [localPath] with TDLib so progress updates can be filtered by file id. */
+    /**
+     * Registers [localPath] with TDLib so progress updates can be filtered by file id.
+     *
+     * getRemoteFile looks a file up by its *remote* id string, so handing it a local path always
+     * produced an error and no id - which is why the upload never reported progress. The request
+     * that actually mints a file id for a local path is preliminaryUploadFile; it also starts
+     * pushing the bytes early, so the sendMessage that follows has less left to do.
+     */
     private suspend fun resolveLocalFileId(localPath: String): Int {
         val response = engine.send(
-            TdRequestBuilder("getRemoteFile")
-                .str("remote_file_id", localPath)
-                .obj("file_type", tdObject("fileTypeNone")),
+            TdRequestBuilder("preliminaryUploadFile")
+                .obj("file", tdObject("inputFileLocal") { it.str("path", localPath) })
+                .obj("file_type", tdObject("fileTypeDocument"))
+                .int("priority", UPLOAD_PRIORITY),
             allowError = true,
-            timeout = 10.seconds,
+            timeout = 60.seconds,
         )
+        if (response.typeName() == "error") {
+            SafeLog.w(
+                TAG,
+                "preliminaryUploadFile failed: " + (response.stringOrNull("message") ?: "?"),
+            )
+            return -1
+        }
         return response.intOrNull("id") ?: -1
     }
 
@@ -1394,6 +1500,13 @@ class TdJsonTelegramClient(
         const val HEX_DIGITS = "0123456789abcdef"
         const val BASE64_ALPHABET =
             "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        /**
+         * Grace between closing one TDLib instance and opening the next. close() already waits for
+         * authorizationStateClosed, so this only covers the OS dropping the last handle on
+         * td.binlog - without it the replacement instance fails with "Can't lock file".
+         */
+        const val RESTART_SETTLE_MS = 500L
+
         const val PREVIEW_PRIORITY = 1
         const val DOWNLOAD_PRIORITY = 8
         const val STREAM_PRIORITY = 16
@@ -1412,6 +1525,12 @@ class TdJsonTelegramClient(
 
         /** Bookkeeping documents the client stores inside a drive; they are not user files. */
         val INTERNAL_DOCUMENT_NAMES = listOf("teledrive.folders.json", "teledrive.keybackup")
+
+        /** Pages of server search before an empty drive list is reported as truly empty. */
+        const val HISTORY_ATTEMPTS = 4
+        const val HISTORY_RETRY_MS = 1_200L
+        /** Above downloads: an upload the user just started should not queue behind a page fetch. */
+        const val UPLOAD_PRIORITY = 32
 
         const val CHAT_SEARCH_LIMIT = 50
         const val CHAT_LIST_LIMIT = 1_000
@@ -1490,3 +1609,5 @@ internal fun String.base64Decode(): ByteArray {
     }
     return out
 }
+
+

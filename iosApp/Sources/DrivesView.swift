@@ -101,7 +101,10 @@ struct FilesView: View {
         }
         .fileImporter(
             isPresented: $showingImporter,
-            allowedContentTypes: [.data],
+            // `.data` alone rejects most of what a phone actually holds: photos and videos live in
+            // the Photos library and are handed over as image/movie UTIs, which are not guaranteed
+            // to conform to public.data. That is why picking a picture did nothing at all.
+            allowedContentTypes: [.item],
             allowsMultipleSelection: false
         ) { result in
             guard case .success(let urls) = result, let url = urls.first else { return }

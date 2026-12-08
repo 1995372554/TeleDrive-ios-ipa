@@ -195,8 +195,25 @@ class IosAppFacade(
 
     // ---- lifecycle ------------------------------------------------------------------------
 
+    /**
+     * Starts the session.
+     *
+     * Only the receive loop used to be started here, so TDLib never received its parameters and
+     * every relaunch fell back to the sign-in screen even though the session database was still
+     * on disk. Stored credentials are replayed instead, which is what lets TDLib restore the
+     * already-authorized account.
+     */
     fun start() {
         client.engine.start()
+        val stored = loadStoredCredentials()
+        if (stored == null) {
+            SafeLog.d(TAG, "start: no stored credentials yet")
+            return
+        }
+        scope.launch {
+            runCatching { client.start(stored) }
+                .onFailure { SafeLog.e(TAG, "start: replaying credentials failed", it) }
+        }
     }
 
     /** Stops TDLib cleanly; the engine drains its receive loop so the session database closes. */
@@ -211,12 +228,51 @@ class IosAppFacade(
 
     fun submitCredentials(apiId: Int, apiHash: String, onResult: (String?) -> Unit) {
         scope.launch {
+            val credentials = TelegramCredentials(apiId = apiId, apiHash = apiHash)
             val failure = runCatching {
-                client.start(TelegramCredentials(apiId = apiId, apiHash = apiHash))
+                client.start(credentials)
+                // Only stored once TDLib accepted them: a rejected pair must not be replayed on
+                // the next launch, or the app would be stuck failing before the user can retype.
+                storeCredentials(credentials)
             }.exceptionOrNull()
             val message = failure?.let { it.message ?: it::class.simpleName }
             deliver { onResult(message) }
         }
+    }
+
+    /** True when an API id/hash pair survives from an earlier launch. */
+    fun hasStoredCredentials(): Boolean = loadStoredCredentials() != null
+
+    /** Path of the encrypted credentials file; reported so the shell can show where state lives. */
+    private fun credentialsFile(): String = directories.datastore + "/credentials.bin"
+
+    private fun storeCredentials(credentials: TelegramCredentials) {
+        runCatching {
+            val plaintext = buildString {
+                append(credentials.apiId)
+                append('\n')
+                append(credentials.apiHash)
+            }.encodeToByteArray()
+            val sealed = credentialCipher.encrypt(plaintext)
+            writeBytes(credentialsFile(), sealed)
+            SafeLog.d(TAG, "stored api credentials for the next launch")
+        }.onFailure { SafeLog.e(TAG, "could not store api credentials", it) }
+    }
+
+    private fun loadStoredCredentials(): TelegramCredentials? = runCatching {
+        val sealed = readBytes(credentialsFile()) ?: return null
+        val plaintext = credentialCipher.decrypt(sealed).decodeToString()
+        val parts = plaintext.split('\n')
+        if (parts.size < 2) return null
+        val id = parts[0].trim().toIntOrNull() ?: return null
+        val hash = parts[1].trim()
+        if (hash.isEmpty()) return null
+        TelegramCredentials(apiId = id, apiHash = hash)
+    }.getOrElse {
+        // A key rotation makes old ciphertext undecryptable. Dropping it sends the user to the
+        // sign-in screen once instead of failing on every launch.
+        SafeLog.w(TAG, "stored api credentials unreadable; asking again")
+        null
     }
 
     fun submitPhoneNumber(phoneNumber: String, onResult: (String?) -> Unit) =
