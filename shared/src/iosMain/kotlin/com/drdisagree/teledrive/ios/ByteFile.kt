@@ -7,6 +7,7 @@ import platform.posix.fclose
 import platform.posix.fopen
 import platform.posix.fread
 import platform.posix.fseek
+import platform.posix.ftell
 import platform.posix.fwrite
 import platform.posix.remove
 import platform.posix.rename
@@ -29,7 +30,8 @@ internal fun readBytes(path: String): ByteArray? {
     val stream = fopen(path, "rb") ?: return null
     try {
         if (fseek(stream, 0L, SEEK_END) != 0) return null
-        val size = ftellSize(stream)
+        // `fopen` hands back CPointer<__sFILE>, which is a CValuesRef, so `ftell` takes it directly.
+        val size = ftell(stream)
         if (size <= 0L || size > MAX_STORED_BYTES) return null
         rewind(stream)
         val bytes = ByteArray(size.toInt())
@@ -64,7 +66,3 @@ internal fun writeBytes(path: String, bytes: ByteArray) {
     remove(path)
     if (rename(temporary, path) != 0) error("cannot move $temporary into place")
 }
-
-/** `ftell` behind a name that does not shadow anything in scope. */
-@OptIn(ExperimentalForeignApi::class)
-private fun ftellSize(stream: platform.posix.FILE): Long = platform.posix.ftell(stream)
