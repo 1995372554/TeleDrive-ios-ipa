@@ -88,7 +88,19 @@ jobs:
           fi
 
       - name: Build Kotlin framework
-        run: bash ./gradlew :shared:linkReleaseFrameworkIosArm64 --stacktrace
+        # The raw job log needs admin rights to download, so compiler errors are also emitted as
+        # runner annotations: those are readable with plain Actions read access, which is the only
+        # way a failing build can be diagnosed from outside the repository settings.
+        run: |
+          set +e
+          bash ./gradlew :shared:linkReleaseFrameworkIosArm64 --stacktrace 2>&1 | tee gradle.log
+          status=${PIPESTATUS[0]}
+          if [ "$status" != "0" ]; then
+            grep -E '^e: |FAILURE:|Caused by:|error:' gradle.log | head -n 40 | while IFS= read -r line; do
+              echo "::error::$line"
+            done
+          fi
+          exit "$status"
 
       - name: Install XcodeGen
         run: brew install xcodegen
