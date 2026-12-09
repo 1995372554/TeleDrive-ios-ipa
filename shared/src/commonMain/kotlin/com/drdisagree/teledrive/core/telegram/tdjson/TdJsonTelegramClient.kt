@@ -1235,7 +1235,7 @@ class TdJsonTelegramClient(
     }
 
     /** TDLib's "the list has no more pages" answer, as opposed to a transient failure. */
-    private fun isEndOfChatList(response: TdJson.Obj): Boolean {
+    private fun isEndOfChatList(response: TdJson): Boolean {
         val code = response.intOrNull("code")
         if (code == 404) return true
         val message = response.stringOrNull("message").orEmpty()
@@ -1428,12 +1428,6 @@ class TdJsonTelegramClient(
         val mime: String,
         val kind: TelegramMediaKind,
     )
-
-    /** `formattedText` is a required object; its entity list has to be present even when empty. */
-    private fun formattedText(text: String): TdJson.Obj = tdObject("formattedText") { b ->
-        b.str("text", text)
-        b.raw("entities", TdJson.Arr(emptyList()))
-    }
 
     override suspend fun copyDocument(
         chatId: Long,
