@@ -11,7 +11,15 @@ data class RemoteDocument(
     val sizeBytes: Long,
     val caption: String,
     val dateSeconds: Int,
-    val miniThumbnail: ByteArray? = null
+    val miniThumbnail: ByteArray? = null,
+    /**
+     * How the file is stored in Telegram.
+     *
+     * A drive listing has to know this because a photo arrives as `messagePhoto`, not as a
+     * document, and re-uploading a copy has to preserve the kind - otherwise copying a picture
+     * inside the drive would silently turn it into an attachment.
+     */
+    val mediaKind: TelegramMediaKind = TelegramMediaKind.DOCUMENT
 ) {
     override fun equals(other: Any?): Boolean =
         other is RemoteDocument && other.chatId == chatId && other.messageId == messageId

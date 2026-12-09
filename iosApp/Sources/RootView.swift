@@ -24,7 +24,7 @@ struct RootView: View {
             } else if auth.isWaitingForCode {
                 CredentialFormView(
                     field: .code,
-                    title: "Enter the code",
+                    title: "输入验证码",
                     subtitle: auth.phoneNumber,
                     placeholder: "12345",
                     keyboard: .numberPad
@@ -32,15 +32,15 @@ struct RootView: View {
             } else if auth.isWaitingForEmailAddress {
                 CredentialFormView(
                     field: .email,
-                    title: "Your email",
-                    subtitle: "Telegram asked for a login email",
+                    title: "你的邮箱",
+                    subtitle: "Telegram 要求填写登录邮箱",
                     placeholder: "you@example.com",
                     keyboard: .emailAddress
                 )
             } else if auth.isWaitingForEmailCode {
                 CredentialFormView(
                     field: .emailCode,
-                    title: "Enter the emailed code",
+                    title: "输入邮件中的验证码",
                     subtitle: auth.emailPattern,
                     placeholder: "12345",
                     keyboard: .numberPad
@@ -48,16 +48,16 @@ struct RootView: View {
             } else if auth.isWaitingForPassword {
                 CredentialFormView(
                     field: .password,
-                    title: "Two-step password",
-                    subtitle: auth.passwordHint.isEmpty ? "Your password" : auth.passwordHint,
-                    placeholder: "Password",
+                    title: "两步验证密码",
+                    subtitle: auth.passwordHint.isEmpty ? "请输入密码" : auth.passwordHint,
+                    placeholder: "密码",
                     secure: true
                 )
             } else if auth.isWaitingForQrScan {
                 VStack(spacing: 16) {
-                    Text("Scan this from Telegram on another device")
+                    Text("用另一台设备上的 Telegram 扫描")
                     Text(auth.link).font(.footnote).textSelection(.enabled)
-                    Button("Use the phone number instead") { model.restart() }
+                    Button("改用手机号登录") { model.restart() }
                 }
                 .padding()
             } else if auth.isRegistrationRequired {
@@ -65,9 +65,9 @@ struct RootView: View {
                     Image(systemName: "person.crop.circle.badge.exclamationmark")
                         .font(.largeTitle)
                         .foregroundStyle(.secondary)
-                    Text("Sign up in the official Telegram app first, then come back.")
+                    Text("请先在官方 Telegram 客户端完成注册，再回到这里。")
                         .multilineTextAlignment(.center)
-                    Button("Check again") { model.restart() }
+                    Button("重新检查") { model.restart() }
                 }
                 .padding()
             } else if auth.isFailed {
@@ -76,11 +76,11 @@ struct RootView: View {
                         .font(.largeTitle)
                         .foregroundStyle(.orange)
                     Text(auth.message).multilineTextAlignment(.center)
-                    Button("Start over") { model.restart() }
+                    Button("重新开始") { model.restart() }
                 }
                 .padding()
             } else if auth.isTerminating {
-                ProgressView("Closing…")
+                ProgressView("正在关闭…")
             } else {
                 StartingDiagnosticView()
             }
@@ -96,12 +96,15 @@ struct RootView: View {
 /// the Kotlin side died before it could report anything.
 private struct StartingDiagnosticView: View {
     @EnvironmentObject private var model: AppModel
-    @State private var logTail: String = "(not loaded)"
+    @State private var logTail: String = "(尚未读取)"
     @State private var exported: String?
 
     var body: some View {
         VStack(spacing: 14) {
-            ProgressView("Starting…")
+            ProgressView("正在启动…")
+            Text("版本 " + Bundle.main.versionString)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
             if let message = model.lastError {
                 Text(message)
                     .font(.footnote)
@@ -109,14 +112,14 @@ private struct StartingDiagnosticView: View {
                     .multilineTextAlignment(.center)
                     .padding(.horizontal)
             }
-            Button("Show engine log") {
+            Button("查看引擎日志") {
                 logTail = DiagnosticLog.readTail()
             }
-            Button("Export log to Files") {
+            Button("导出日志到“文件”") {
                 exported = DiagnosticLog.exportToDocuments()
             }
             if let exported {
-                Text("Saved to " + exported)
+                Text("已保存到 " + exported)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -151,11 +154,11 @@ private enum DiagnosticLog {
     /// interesting exchange.
     static func readTail(maxBytes: Int = 6 * 1024) -> String {
         guard let url = logURL, let data = try? Data(contentsOf: url) else {
-            return "(log not written yet)"
+            return "(日志尚未写入)"
         }
         let start = max(0, data.count - maxBytes)
         let slice = data.subdata(in: start..<data.count)
-        return String(data: slice, encoding: .utf8) ?? "(log not utf-8)"
+        return String(data: slice, encoding: .utf8) ?? "(日志不是 UTF-8)"
     }
 
     /// Copies the log into Documents, which the Files app exposes (UIFileSharingEnabled).
@@ -168,9 +171,9 @@ private enum DiagnosticLog {
         do {
             let data = try Data(contentsOf: url)
             try data.write(to: target, options: .atomic)
-            return "Files/On My iPhone/TeleDrive/teledrive-debug.log"
+            return "文件 App / 我的 iPhone / TeleDrive / teledrive-debug.log"
         } catch {
-            return "export failed: " + error.localizedDescription
+            return "导出失败：" + error.localizedDescription
         }
     }
 }
@@ -189,23 +192,26 @@ private struct PhoneEntryView: View {
                 TextField("api_id", text: $apiId).keyboardType(.numberPad)
                 TextField("api_hash", text: $apiHash).autocorrectionDisabled()
             }
-            Section("Phone number") {
-                TextField("+15551234567", text: $phone).keyboardType(.phonePad)
+            Section("手机号") {
+                TextField("+8613800138000", text: $phone).keyboardType(.phonePad)
             }
             if let error {
                 Section { Text(error).foregroundStyle(.red) }
             }
             Section {
-                Button(busy ? "Working…" : "Continue") { submit() }
+                Button(busy ? "处理中…" : "继续") { submit() }
                     .disabled(busy || apiId.isEmpty || apiHash.isEmpty || phone.isEmpty)
             }
             Section {
-                Text("Get your own api_id and api_hash from my.telegram.org. TeleDrive never ships shared credentials.")
+                Text("api_id 和 api_hash 需要你自己在 my.telegram.org 申请。TeleDrive 不内置任何公共凭据。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                Text("版本 " + Bundle.main.versionString)
                     .font(.footnote)
                     .foregroundStyle(.secondary)
             }
         }
-        .navigationTitle("Sign in")
+        .navigationTitle("登录")
     }
 
     private func submit() {
@@ -265,12 +271,12 @@ private struct CredentialFormView: View {
                 Section { Text(error).foregroundStyle(.red) }
             }
             Section {
-                Button(busy ? "Checking…" : "Continue") { send() }
+                Button(busy ? "校验中…" : "继续") { send() }
                     .disabled(busy || value.isEmpty)
             }
             if field == .code {
                 Section {
-                    Button("Resend the code") { model.resendCode() }
+                    Button("重新发送验证码") { model.resendCode() }
                 }
             }
             // Without this the sign-in flow was one-way: each step replaces the previous screen
@@ -280,7 +286,7 @@ private struct CredentialFormView: View {
             // rather than destroying it, so a session that is already authorised still comes
             // straight back and nothing on disk is lost.
             Section {
-                Button(busy ? "Going back…" : "Back") {
+                Button("返回上一步") {
                     busy = true
                     error = nil
                     model.restart()

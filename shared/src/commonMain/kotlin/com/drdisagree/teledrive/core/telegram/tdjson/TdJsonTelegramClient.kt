@@ -1,4 +1,4 @@
-﻿package com.drdisagree.teledrive.core.telegram.tdjson
+package com.drdisagree.teledrive.core.telegram.tdjson
 
 import com.drdisagree.teledrive.core.common.SafeLog
 import com.drdisagree.teledrive.core.telegram.CodeDeliveryChannel
@@ -14,6 +14,7 @@ import com.drdisagree.teledrive.core.telegram.TelegramDownloadEvent
 import com.drdisagree.teledrive.core.telegram.TelegramException
 import com.drdisagree.teledrive.core.telegram.TelegramFileInfo
 import com.drdisagree.teledrive.core.telegram.TelegramLimits
+import com.drdisagree.teledrive.core.telegram.TelegramMediaKind
 import com.drdisagree.teledrive.core.telegram.TelegramProxy
 import com.drdisagree.teledrive.core.telegram.TelegramProxyType
 import com.drdisagree.teledrive.core.telegram.TelegramUploadEvent
@@ -90,6 +91,20 @@ class TdJsonTelegramClient(
 
     /** File ids this session has downloaded, so "clear downloads" can delete them one by one. */
     private val downloadedFileIds = LinkedHashSet<Int>()
+
+    /**
+     * True once Telegram has actually delivered this account's chat list.
+     *
+     * `authorizationStateReady` says the account is signed in; it does not say the chats have
+     * arrived. Right after sign-in `getChats` answers an empty vector and `loadChats` is still
+     * working, so a drive scan run at that moment finds nothing - and the caller answered that by
+     * creating a channel, which is how a user ends up with a second, empty drive and their real
+     * data apparently gone. Every scan therefore waits for this flag first.
+     */
+    private var chatListSynced = false
+
+    /** True once TDLib reports the connection ready, so the list is worth asking for. */
+    private var connectionReady = false
 
     override suspend fun start(credentials: TelegramCredentials) {
         startLock.withLock {
@@ -222,9 +237,12 @@ class TdJsonTelegramClient(
             "updateAuthorizationState" ->
                 applyAuthorizationState(update.objOrNull("authorization_state"))
 
-            "updateConnectionState" -> _connectionState.value = connectionStateOf(
-                update.objOrNull("state")?.typeName(),
-            )
+            "updateConnectionState" -> {
+                val next = connectionStateOf(update.objOrNull("state")?.typeName())
+                _connectionState.value = next
+                // Signal only; the list itself is confirmed by asking for it.
+                if (next == TelegramConnectionState.READY) connectionReady = true
+            }
 
             "updateFile" -> fileUpdates.tryEmit(update)
 
@@ -413,6 +431,9 @@ class TdJsonTelegramClient(
 
     override suspend fun logout() {
         engine.send(TdRequestBuilder("logOut"), timeout = 30.seconds, allowError = true)
+        // Another account signs in next; its chat list has to be waited for from scratch.
+        chatListSynced = false
+        connectionReady = false
         _authState.value = TelegramAuthState.LoggingOut
     }
 
@@ -566,7 +587,10 @@ class TdJsonTelegramClient(
     override suspend fun listStorageChannels(knownChatIds: List<Long>): List<StorageChannel> {
         awaitAuthorized()
 
-        val known = validateCandidates(knownChatIds.toSet())
+        val remembered = knownChatIds.toSet()
+        // The remembered ids get the expensive marker check: that is the only way a drive the
+        // user renamed on another platform stays recognised.
+        val known = validateCandidates(remembered, allowNonDriveTitle = true)
         val knownIds = known.map { it.chatId }.toHashSet()
 
         val candidates = LinkedHashSet<Long>()
@@ -586,9 +610,18 @@ class TdJsonTelegramClient(
             }
         }
 
-        val discovered = validateCandidates(candidates.filterNot { it in knownIds }.toSet())
-        val all = (known + discovered).sortedByDescending { it.documentCount }
-        SafeLog.d(TAG, "Drives: ${all.size} found, ${known.size} already known")
+        // Discovered chats are only accepted on the drive title. Checking the description of every
+        // chat in the account is what breaks discovery for somebody with a few hundred chats: each
+        // check is a request, Telegram answers 420 FLOOD_WAIT, every failure is swallowed, and the
+        // drive list comes back empty - which reads exactly like "my channel was not found".
+        val discovered = validateCandidates(candidates - knownIds, allowNonDriveTitle = false)
+        val all = (known + discovered).distinctBy { it.chatId }.sortedByDescending { it.documentCount }
+        SafeLog.d(
+            TAG,
+            "Drives: ${all.size} found (${known.size} remembered, ${
+                candidates.size
+            } chats scanned)",
+        )
         return all
     }
 
@@ -629,31 +662,86 @@ class TdJsonTelegramClient(
         }
     }
 
-    /** Only an own private channel carrying the drive title counts as a drive. */
-    private suspend fun validateCandidates(candidates: Set<Long>): List<StorageChannel> =
-        candidates.mapNotNull { chatId ->
-            runCatching { channelOf(chatId) }.getOrNull()
-        }
+    /**
+     * Keeps the chats that really are drives.
+     *
+     * @param allowNonDriveTitle true for ids the shell remembered from an earlier launch. Such a
+     * drive may have been renamed on another platform, and the marker is then the only remaining
+     * evidence; a chat the user happens to follow cannot be adopted that way, because it has no
+     * marker. Discovered chats are matched on the drive title only, which keeps this from turning
+     * into one description request per chat in the account.
+     */
+    private suspend fun validateCandidates(
+        candidates: Set<Long>,
+        allowNonDriveTitle: Boolean,
+    ): List<StorageChannel> = candidates.mapNotNull { chatId ->
+        runCatching { channelOf(chatId, allowNonDriveTitle) }
+            .onFailure { SafeLog.w(TAG, "channelOf($chatId) threw: " + (it.message ?: it::class.simpleName)) }
+            .getOrNull()
+    }
 
-    private suspend fun channelOf(chatId: Long): StorageChannel? {
+    /**
+     * Decides whether one chat is a drive.
+     *
+     * Every rejection is logged with the specific reason it happened. The caller swallows the
+     * exception, so a drive that fails one check simply vanished from the list with no trace of
+     * which check it was - which is indistinguishable from "the channel was never found". The
+     * marker check is the one worth reading for a real drive: it is written into the channel
+     * description, and TDLib does not return that description from `getChat`, so a drive whose
+     * marker is missing or unreadable fails here and nowhere else.
+     */
+    private suspend fun channelOf(chatId: Long, allowNonDriveTitle: Boolean = false): StorageChannel? {
         val chat = engine.send(
             TdRequestBuilder("getChat").num("chat_id", chatId),
             allowError = true,
         )
-        if (chat.typeName() == "error") return null
+        if (chat.typeName() == "error") {
+            SafeLog.d(TAG, "reject $chatId: getChat " + (chat.stringOrNull("message") ?: "failed"))
+            return null
+        }
         val title = chat.stringOrNull("title") ?: return null
-        val type = chat.objOrNull("type") ?: return null
-        if (type.typeName() != "chatTypeSupergroup") return null
+        val type = chat.objOrNull("type")
+        if (type == null) {
+            SafeLog.d(TAG, "reject $chatId '$title': no type")
+            return null
+        }
+        if (type.typeName() != "chatTypeSupergroup") {
+            SafeLog.d(TAG, "reject $chatId '$title': type " + type.typeName())
+            return null
+        }
         val isChannel = type.boolOrNull("is_channel") ?: false
-        if (!isChannel) return null
+        if (!isChannel) {
+            SafeLog.d(TAG, "reject $chatId '$title': supergroup but not a channel")
+            return null
+        }
         val supergroupId = type.longOrNull("supergroup_id") ?: return null
-        // A marker is written by this app and by the desktop client, so a drive stays
-        // recognised after its channel is renamed. Only unmarked channels must still carry
-        // the drive title.
-        val marked = hasStorageMarker(supergroupId)
-        if (!marked && !isDriveTitle(title)) return null
-        if (!isOwnPrivateChannel(supergroupId)) return null
-        if (!marked) writeMarker(chatId, "")
+
+        // The title check comes first because it is free: it is already in the answer above, while
+        // the marker lives behind a description request. Doing it the other way round spends one
+        // request per chat in the account and trips Telegram's flood limit.
+        if (allowNonDriveTitle) {
+            val marked = hasStorageMarker(supergroupId)
+            if (!marked && !isDriveTitle(title)) {
+                SafeLog.d(TAG, "reject $chatId '$title': no marker and not a drive title")
+                return null
+            }
+            if (!isOwnPrivateChannel(supergroupId)) {
+                SafeLog.d(TAG, "reject $chatId '$title': not an own private channel")
+                return null
+            }
+            if (!marked) writeMarker(chatId, "")
+        } else {
+            if (!isDriveTitle(title)) {
+                SafeLog.d(TAG, "reject $chatId '$title': title is not a drive title")
+                return null
+            }
+            if (!isOwnPrivateChannel(supergroupId)) {
+                SafeLog.d(TAG, "reject $chatId '$title': not an own private channel")
+                return null
+            }
+        }
+        SafeLog.d(TAG, "accepted drive $chatId '$title'")
+
         val photo = chat.objOrNull("photo")
             ?.objOrNull("small")
             ?.objOrNull("local")
@@ -662,43 +750,136 @@ class TdJsonTelegramClient(
         return StorageChannel(
             chatId = chatId,
             title = title,
-            documentCount = documentCount(chatId),
+            documentCount = safeDocumentCount(chatId),
             photoPath = photo,
         )
     }
 
-    /** A drive is a channel this account created and never published a username on. */
-    private suspend fun isOwnPrivateChannel(supergroupId: Long): Boolean {
+    /**
+     * Whether a drive is a channel this account created and never published a username on.
+     *
+     * Three answers, not two. `getSupergroup` fails for a supergroup TDLib has not fetched yet -
+     * exactly the state of a session that has just signed in - and answering "not mine" to that
+     * threw away real drives: the channel was there, one transient error made it look foreign, and
+     * the scan then reported that the account had no drive at all. [Ownership.UNKNOWN] keeps that
+     * apart from a definite rejection so the caller can retry instead of concluding.
+     */
+    private suspend fun ownership(supergroupId: Long): Ownership {
         val supergroup = engine.send(
             TdRequestBuilder("getSupergroup").num("supergroup_id", supergroupId),
             allowError = true,
         )
-        if (supergroup.typeName() == "error") return false
+        if (supergroup.typeName() == "error") {
+            val message = supergroup.stringOrNull("message").orEmpty()
+            // 404 means TDLib has no such supergroup for this account, which is a real answer.
+            val code = supergroup.intOrNull("code")
+            if (code == 404 || message.contains("Not Found", ignoreCase = true)) {
+                return Ownership.NOT_OWNER
+            }
+            SafeLog.d(TAG, "getSupergroup($supergroupId) unknown: $message")
+            return Ownership.UNKNOWN
+        }
         val status = supergroup.objOrNull("status")?.typeName()
-        if (status != "chatMemberStatusCreator") return false
+        if (status != "chatMemberStatusCreator") return Ownership.NOT_OWNER
         val usernames = supergroup.objOrNull("usernames")
             ?.arrayOrNull("active_usernames")
             ?.items
             .orEmpty()
-        return usernames.isEmpty()
+        return if (usernames.isEmpty()) Ownership.OWNER else Ownership.NOT_OWNER
     }
 
     /**
-     * User files only.
+     * Retries [ownership] a few times, because a fresh session answers "unknown" for a moment
+     * before the supergroup is cached. Only a definite NOT_OWNER is treated as a rejection.
+     */
+    private suspend fun isOwnPrivateChannel(supergroupId: Long): Boolean =
+        when (ownershipWithRetry(supergroupId)) {
+            Ownership.OWNER -> true
+            // Still unknown after every retry: treat it as ours rather than dropping a drive the
+            // user can see in Telegram. A channel that is not theirs is caught by the title rule.
+            Ownership.UNKNOWN -> true
+            Ownership.NOT_OWNER -> false
+        }
+
+    private suspend fun ownershipWithRetry(supergroupId: Long): Ownership {
+        var last = Ownership.UNKNOWN
+        repeat(OWNERSHIP_ATTEMPTS) { attempt ->
+            last = ownership(supergroupId)
+            if (last != Ownership.UNKNOWN) return last
+            if (attempt < OWNERSHIP_ATTEMPTS - 1) delay(OWNERSHIP_RETRY_MS)
+        }
+        return last
+    }
+
+    /**
+     * User files and media only.
      *
-     * `getSupergroupFullInfo` carries no message count, so the count has to come from a document
-     * search. The bookkeeping documents the client stores inside the drive are not user files and
-     * are subtracted.
+     * `getSupergroupFullInfo` carries no message count, so the count comes from
+     * `getChatMessageCount`, which answers the total directly instead of making the client page
+     * through results. No single filter covers documents, photos, videos and animations, so the
+     * totals are added up - counting only documents made a channel full of pictures report zero
+     * files. The bookkeeping documents the client stores inside the drive are not user files and
+     * are subtracted; they are documents, so they only affect the document total.
      */
     private suspend fun documentCount(chatId: Long): Int {
-        val total = documentCount(chatId, "")
+        var total = 0
+        for (filter in COUNT_FILTERS) total += countMessages(chatId, filter)
         if (total == 0) return 0
         var internal = 0
-        for (name in INTERNAL_DOCUMENT_NAMES) internal += documentCount(chatId, name)
+        for (name in INTERNAL_DOCUMENT_NAMES) {
+            internal += searchCount(chatId, name)
+        }
         return (total - internal).coerceAtLeast(0)
     }
 
-    private suspend fun documentCount(chatId: Long, query: String): Int {
+    /**
+     * The count for the drive list, which must never cost the drive itself.
+     *
+     * `documentCount` makes up to five requests with a 45 second timeout each. It runs inside
+     * `channelOf`, which its caller wraps in `runCatching` - so a single timeout would throw past
+     * the drive and delete it from the list. A drive whose file count cannot be read is still a
+     * drive, and still openable; only its badge is missing.
+     */
+    private suspend fun safeDocumentCount(chatId: Long): Int =
+        runCatching { documentCount(chatId) }
+            .onFailure { SafeLog.w(TAG, "count of $chatId failed: " + (it.message ?: it::class.simpleName)) }
+            .getOrDefault(0)
+
+    /**
+     * One `getChatMessageCount` call.
+     *
+     * `getChatMessageCount` has no query in the 1.8.66 schema, so it can only answer the total for
+     * a filter. That is exactly what is needed here: the whole channel is one filter at a time.
+     */
+    private suspend fun countMessages(chatId: Long, filterType: String): Int {
+        val counted = engine.send(
+            TdRequestBuilder("getChatMessageCount")
+                .num("chat_id", chatId)
+                .raw("topic_id", TdJson.Null)
+                .obj("filter", tdObject(filterType))
+                .bool("return_local", false),
+            allowError = true,
+            timeout = 45.seconds,
+        )
+        if (counted.typeName() == "error") {
+            SafeLog.w(
+                TAG,
+                "getChatMessageCount($filterType) failed: " +
+                    (counted.stringOrNull("message") ?: "?"),
+            )
+            return 0
+        }
+        return counted.intOrNull("count") ?: 0
+    }
+
+    /**
+     * How many document messages match [query].
+     *
+     * Only used to subtract the client's bookkeeping documents, which have to be found by name and
+     * so cannot use `getChatMessageCount`. A one-result search reports the same total in
+     * `total_count` far more cheaply than paging through them.
+     */
+    private suspend fun searchCount(chatId: Long, query: String): Int {
         val found = engine.send(
             TdRequestBuilder("searchChatMessages")
                 .num("chat_id", chatId)
@@ -788,16 +969,39 @@ class TdJsonTelegramClient(
     /**
      * Returns the drive to write into, creating one only when the account really has none.
      *
-     * Retried because a freshly signed-in client knows nothing yet: the first searches come back
-     * empty and a drive created a moment ago is still propagating. Creating a drive on every miss
-     * is what leaves duplicate channels behind, so the discovery gets several attempts first.
+     * The hard case is a launch that finds nothing: "no drive yet" and "the chat list has not
+     * arrived" look identical from here, and creating one on the second case is how a user ends up
+     * with a duplicate empty drive while their real one sits on the server. So the list is waited
+     * for first, and creation is only allowed once that wait has proof the account was scanned.
      */
     override suspend fun ensureStorageChat(knownChatId: Long?): Long {
+        // Same gate as the drive list: neither a search nor a chat-list scan means anything before
+        // the session is authorised and the chats have arrived.
+        awaitAuthorized()
         val known = if (knownChatId != null && knownChatId != 0L) knownChatId else null
         if (known != null && isStorageChat(known)) return known
         repeat(DISCOVERY_ATTEMPTS) { attempt ->
             findStorageChat()?.let { return it }
             if (attempt < DISCOVERY_ATTEMPTS - 1) delay(DISCOVERY_RETRY_MS)
+        }
+        // Reaching here without a synced list means the scan proved nothing about this account.
+        // Creating a channel now would be guessing; one more sync wait is the honest answer, and
+        // it is still bounded.
+        if (!chatListSynced) {
+            SafeLog.w(TAG, "no drive found and the list was never synced; waiting once more")
+            awaitChatListSynced()
+            findStorageChat()?.let { return it }
+            // The wait produced a real list and still no drive: the account genuinely has none.
+            if (!chatListSynced) {
+                SafeLog.w(TAG, "still unsynced; refusing to create a drive that may already exist")
+                // Reported as a network failure rather than an IllegalStateException: the cause
+                // really is the sync not arriving, and callers already surface TelegramException
+                // as a retryable error instead of crashing the screen.
+                throw TelegramException(
+                    code = 500,
+                    message = "network: Telegram has not delivered this account's chat list yet",
+                )
+            }
         }
         return createStorageChannel(STORAGE_TITLE).chatId
     }
@@ -941,9 +1145,103 @@ class TdJsonTelegramClient(
     private fun isDriveTitle(title: String): Boolean =
         title == STORAGE_TITLE || title.startsWith("$STORAGE_TITLE ")
 
+    /**
+     * Waits until the account is signed in AND its chat list has arrived.
+     *
+     * Sign-in and sync are two different things. `authorizationStateReady` is raised as soon as
+     * the session is authorised, while the chats are still being fetched in the background: at
+     * that instant `getChats` returns an empty vector, `loadChats` answers 404, and any scan of the
+     * account concludes "this user has no drive". That is what made the app create a fresh empty
+     * channel on every launch instead of finding the existing one.
+     *
+     * The wait is bounded and never fatal: on timeout the caller proceeds as before, because a
+     * slow network must not block sign-in. It only removes the case where the list was known to be
+     * incomplete but the result was trusted anyway.
+     */
     private suspend fun awaitAuthorized() {
-        if (_authState.value == TelegramAuthState.Ready) return
-        withTimeoutOrNull(AUTH_WAIT) { authState.first { it == TelegramAuthState.Ready } }
+        if (_authState.value != TelegramAuthState.Ready) {
+            withTimeoutOrNull(AUTH_WAIT) { authState.first { it == TelegramAuthState.Ready } }
+        }
+        if (_authState.value != TelegramAuthState.Ready) return
+        awaitChatListSynced()
+    }
+
+    /**
+     * Asks for the chat list until Telegram answers with something, or the budget runs out.
+     *
+     * A non-empty `getChats` is proof the list is usable. `loadChats` alone is not: it returns Ok
+     * while the list is still empty, so polling until it first returns an error is the signal that
+     * every page has been delivered. Both are tried, and the flag is only set on real evidence.
+     */
+    private suspend fun awaitChatListSynced() {
+        if (chatListSynced) return
+        // The current value matters, not just future updates: a relaunch of an already-authorised
+        // session may reach READY before anything subscribes, and `first { }` would then wait the
+        // whole timeout for an update that already happened.
+        if (!connectionReady && _connectionState.value != TelegramConnectionState.READY) {
+            // The connection is what carries the list; waiting on it is cheaper than polling.
+            withTimeoutOrNull(CONNECTION_WAIT) {
+                connectionState.first { it == TelegramConnectionState.READY }
+            }
+        }
+        // Bounded by attempts, not by a clock: commonMain has no wall-clock now() that would keep
+        // this identical on every target, and the poll interval already bounds the real time.
+        var previousCount = -1
+        var previousAttempt = -1
+        repeat(SYNC_ATTEMPTS) { attempt ->
+            // loadChats is what advances the download: Ok means another page may follow, and a
+            // "not found" error means TDLib has delivered every page it has. That error is the
+            // only positive proof of a finished list - an empty getChats alone is also what a
+            // brand-new account with no chats at all looks like, and treating that as "not
+            // synced" would block it.
+            val loaded = engine.send(
+                TdRequestBuilder("loadChats")
+                    .obj("chat_list", tdObject("chatListMain"))
+                    .int("limit", CHAT_LIST_PAGE),
+                allowError = true,
+            )
+            val listed = engine.send(
+                TdRequestBuilder("getChats")
+                    .obj("chat_list", tdObject("chatListMain"))
+                    .int("limit", CHAT_LIST_LIMIT),
+                allowError = true,
+            )
+            val count = listed.arrayOrNull("chat_ids")?.items?.size ?: 0
+            // TDLib answers "not found" once the list is exhausted, but it answers the same shape
+            // for a rate limit or a server error. Reading every error as "complete" would freeze
+            // the scan on an account whose list never arrived, so the code is checked rather than
+            // the mere presence of an error.
+            if (loaded.typeName() == "error" && isEndOfChatList(loaded)) {
+                chatListSynced = true
+                SafeLog.d(TAG, "chat list fully loaded with $count chats")
+                return
+            }
+            // Pages stream in asynchronously, so a size that stopped growing is the other proof
+            // of a complete list. A single sample cannot show that, hence the second round.
+            if (count > 0 && count == previousCount && previousAttempt >= 0 &&
+                attempt - previousAttempt >= SYNC_SETTLED_ROUNDS
+            ) {
+                chatListSynced = true
+                SafeLog.d(TAG, "chat list settled with $count chats")
+                return
+            }
+            if (count != previousCount) {
+                previousCount = count
+                previousAttempt = attempt
+            }
+            if (attempt < SYNC_ATTEMPTS - 1) delay(SYNC_POLL_MS)
+        }
+        SafeLog.w(TAG, "chat list did not finish loading; scans will run against a partial list")
+    }
+
+    /** TDLib's "the list has no more pages" answer, as opposed to a transient failure. */
+    private fun isEndOfChatList(response: TdJson.Obj): Boolean {
+        val code = response.intOrNull("code")
+        if (code == 404) return true
+        val message = response.stringOrNull("message").orEmpty()
+        return message.contains("Not Found", ignoreCase = true) ||
+            message.contains("can't be found", ignoreCase = true) ||
+            message.contains("cannot be found", ignoreCase = true)
     }
 
     override suspend fun openChat(chatId: Long) {
@@ -1004,19 +1302,20 @@ class TdJsonTelegramClient(
         chatId: Long,
         fromMessageId: Long,
         limit: Int,
+        filterType: String = HISTORY_FILTER,
     ): List<TdJson.Obj> {
         val found = engine.send(
             TdRequestBuilder("searchChatMessages")
                 .num("chat_id", chatId)
-                // topic_id, sender_id and filter are nullable; the server-side document filter is
-                // still worth setting so a text-only channel costs one empty page, not 50.
+                // topic_id, sender_id and filter are nullable; the filter is set so a channel
+                // that also holds plain text costs one empty page, not 50.
                 .raw("topic_id", TdJson.Null)
                 .str("query", "")
                 .raw("sender_id", TdJson.Null)
                 .num("from_message_id", fromMessageId)
                 .int("offset", 0)
                 .int("limit", limit)
-                .obj("filter", tdObject("searchMessagesFilterDocument")),
+                .obj("filter", tdObject(filterType)),
             allowError = true,
             timeout = 90.seconds,
         )
@@ -1038,29 +1337,102 @@ class TdJsonTelegramClient(
         return toRemoteDocument(chatId, message as TdJson.Obj)
     }
 
+    /**
+     * Maps a message to a document, whatever kind of media it carries.
+     *
+     * Only `messageDocument` used to be read. Once photos and videos started going out as
+     * `messagePhoto` and `messageVideo` they would have been sent successfully and then been
+     * invisible in the list, so all three content types are read, plus animations (GIFs and
+     * short clips sent as media arrive that way).
+     */
     private fun toRemoteDocument(chatId: Long, message: TdJson.Obj): RemoteDocument? {
         val messageId = message.longOrNull("id") ?: return null
         val content = message.objOrNull("content") ?: return null
-        if (content.typeName() != "messageDocument") return null
-        val document = content.objOrNull("document") ?: return null
-        val file = document.objOrNull("document") ?: return null
-        val remote = file.objOrNull("remote") ?: return null
+        val caption = content.objOrNull("caption")?.stringOrNull("text") ?: ""
 
+        val (file, fileName, mimeType, mediaKind) = when (content.typeName()) {
+            "messageDocument" -> {
+                val document = content.objOrNull("document") ?: return null
+                val file = document.objOrNull("document") ?: return null
+                MediaRef(
+                    file = file,
+                    name = document.stringOrNull("file_name") ?: "file",
+                    mime = document.stringOrNull("mime_type") ?: "application/octet-stream",
+                    kind = TelegramMediaKind.DOCUMENT,
+                )
+            }
+
+            "messagePhoto" -> {
+                // A photo is stored as several sizes; the largest one is the original and the
+                // only one worth downloading verbatim.
+                val photo = content.objOrNull("photo") ?: return null
+                val sizes = photo.arrayOrNull("sizes")?.asObjects().orEmpty()
+                val largest = sizes.maxByOrNull { it.intOrNull("width") ?: 0 }
+                    ?: return null
+                val file = largest.objOrNull("photo") ?: return null
+                MediaRef(
+                    file = file,
+                    name = "photo_$messageId.jpg",
+                    mime = "image/jpeg",
+                    kind = TelegramMediaKind.PHOTO,
+                )
+            }
+
+            "messageVideo" -> {
+                val video = content.objOrNull("video") ?: return null
+                val file = video.objOrNull("video") ?: return null
+                MediaRef(
+                    file = file,
+                    name = video.stringOrNull("file_name") ?: "video_$messageId.mp4",
+                    mime = video.stringOrNull("mime_type") ?: "video/mp4",
+                    kind = TelegramMediaKind.VIDEO,
+                )
+            }
+
+            "messageAnimation" -> {
+                val animation = content.objOrNull("animation") ?: return null
+                val file = animation.objOrNull("animation") ?: return null
+                MediaRef(
+                    file = file,
+                    name = animation.stringOrNull("file_name") ?: "animation_$messageId.mp4",
+                    mime = animation.stringOrNull("mime_type") ?: "video/mp4",
+                    kind = TelegramMediaKind.VIDEO,
+                )
+            }
+
+            else -> return null
+        }
+
+        val remote = file.objOrNull("remote") ?: return null
         val remoteFileId = remote.stringOrNull("id") ?: return null
         val uniqueId = remote.stringOrNull("unique_id") ?: remoteFileId
-        val caption = content.objOrNull("caption")?.stringOrNull("text") ?: ""
 
         return RemoteDocument(
             chatId = chatId,
             messageId = messageId,
             remoteFileId = remoteFileId,
             uniqueFileId = uniqueId,
-            fileName = document.stringOrNull("file_name") ?: "file",
-            mimeType = document.stringOrNull("mime_type") ?: "application/octet-stream",
+            fileName = fileName,
+            mimeType = mimeType,
             sizeBytes = file.longOrNull("size") ?: 0L,
             caption = caption,
             dateSeconds = message.intOrNull("date") ?: 0,
+            mediaKind = mediaKind,
         )
+    }
+
+    /** The four facts every media content type carries, so the mapping above stays one shape. */
+    private data class MediaRef(
+        val file: TdJson.Obj,
+        val name: String,
+        val mime: String,
+        val kind: TelegramMediaKind,
+    )
+
+    /** `formattedText` is a required object; its entity list has to be present even when empty. */
+    private fun formattedText(text: String): TdJson.Obj = tdObject("formattedText") { b ->
+        b.str("text", text)
+        b.raw("entities", TdJson.Arr(emptyList()))
     }
 
     override suspend fun copyDocument(
@@ -1295,33 +1667,103 @@ class TdJsonTelegramClient(
         mimeType: String,
         caption: String,
         thumbnailPath: String?,
+    ): Flow<TelegramUploadEvent> = uploadMedia(
+        chatId = chatId,
+        localPath = localPath,
+        fileName = fileName,
+        mimeType = mimeType,
+        caption = caption,
+        kind = TelegramMediaKind.DOCUMENT,
+        thumbnailPath = thumbnailPath,
+    )
+
+    override fun uploadMedia(
+        chatId: Long,
+        localPath: String,
+        fileName: String,
+        mimeType: String,
+        caption: String,
+        kind: TelegramMediaKind,
+        width: Int,
+        height: Int,
+        durationSeconds: Int,
+        thumbnailPath: String?,
     ): Flow<TelegramUploadEvent> = channelFlow {
         val localFileId = resolveLocalFileId(localPath)
         trySend(TelegramUploadEvent.Started(localFileId.toLong()))
 
-        // `inputMessageDocument.document` is an inputDocument, not an InputFile: it wraps the
-        // file together with its thumbnail and the content-type-detection flag. Handing it an
-        // inputFileLocal directly is a type mismatch, and TDLib rejects the whole sendMessage -
-        // which on the device looked like "upload does nothing". `formattedText.entities` is a
-        // required vector and has to be present even when empty.
-        val content = tdObject("inputMessageDocument") {
-            it.obj(
-                "document",
-                tdObject("inputDocument") { d ->
-                    d.obj("document", tdObject("inputFileLocal") { b -> b.str("path", localPath) })
-                    // An inputThumbnail needs width and height; without them the preview is left
-                    // out rather than guessed. TDLib makes its own for images and video anyway.
-                    d.raw("thumbnail", TdJson.Null)
-                    d.bool("disable_content_type_detection", fileName.isEmpty())
-                },
-            )
-            it.obj(
-                "caption",
-                tdObject("formattedText") { b ->
-                    b.str("text", caption)
-                    b.raw("entities", TdJson.Arr(emptyList()))
-                },
-            )
+        // Every InputMessageContent variant is a different constructor, and TDLib rejects a
+        // mismatched one outright instead of falling back to a document. The three shapes below
+        // are taken from the 1.8.66 schema:
+        //
+        //   inputMessageDocument  document:inputDocument caption:formattedText
+        //   inputMessagePhoto     photo:inputPhoto caption show_caption_above_media
+        //                         self_destruct_type has_spoiler
+        //   inputMessageVideo     video:inputVideo caption show_caption_above_media
+        //                         self_destruct_type has_spoiler
+        //
+        // and each nested type has its own required vectors. `formattedText.entities` and both
+        // `added_sticker_file_ids` vectors have to be present even when empty; omitting them made
+        // TDLib answer "Parameters aren't specified" for the whole send.
+        val content = when (kind) {
+            TelegramMediaKind.PHOTO -> tdObject("inputMessagePhoto") {
+                it.obj(
+                    "photo",
+                    tdObject("inputPhoto") { p ->
+                        p.obj("photo", tdObject("inputFileLocal") { b -> b.str("path", localPath) })
+                        // A thumbnail is only delivered in secret chats and TDLib derives a
+                        // better one from the image itself.
+                        p.raw("thumbnail", TdJson.Null)
+                        // Live photos carry a video half; this path has none.
+                        p.raw("video", TdJson.Null)
+                        p.raw("added_sticker_file_ids", TdJson.Arr(emptyList()))
+                        // Zero means "unknown": the server measures the image and fills these in.
+                        p.int("width", width.coerceAtLeast(0))
+                        p.int("height", height.coerceAtLeast(0))
+                    },
+                )
+                it.obj("caption", formattedText(caption))
+                it.bool("show_caption_above_media", false)
+                it.raw("self_destruct_type", TdJson.Null)
+                it.bool("has_spoiler", false)
+            }
+
+            TelegramMediaKind.VIDEO -> tdObject("inputMessageVideo") {
+                it.obj(
+                    "video",
+                    tdObject("inputVideo") { v ->
+                        v.obj("video", tdObject("inputFileLocal") { b -> b.str("path", localPath) })
+                        v.raw("thumbnail", TdJson.Null)
+                        v.raw("cover", TdJson.Null)
+                        v.int("start_timestamp", 0)
+                        v.raw("added_sticker_file_ids", TdJson.Arr(emptyList()))
+                        v.int("duration", durationSeconds.coerceAtLeast(0))
+                        v.int("width", width.coerceAtLeast(0))
+                        v.int("height", height.coerceAtLeast(0))
+                        // Streaming is what makes the file play before it has finished
+                        // downloading, which is the whole point of sending it as a video.
+                        v.bool("supports_streaming", true)
+                    },
+                )
+                it.obj("caption", formattedText(caption))
+                it.bool("show_caption_above_media", false)
+                it.raw("self_destruct_type", TdJson.Null)
+                it.bool("has_spoiler", false)
+            }
+
+            TelegramMediaKind.DOCUMENT -> tdObject("inputMessageDocument") {
+                it.obj(
+                    "document",
+                    tdObject("inputDocument") { d ->
+                        d.obj("document", tdObject("inputFileLocal") { b -> b.str("path", localPath) })
+                        // An inputThumbnail needs width and height; without them the preview is
+                        // left out rather than guessed. TDLib makes its own for images and video.
+                        d.raw("thumbnail", TdJson.Null)
+                        d.bool("disable_content_type_detection", fileName.isEmpty())
+                    },
+                )
+                it.obj("caption", formattedText(caption))
+            }
         }
         // TDLib derives the file name and MIME type from the path, so the two arguments are
         // informational; keeping them named here documents what the caller already resolved.
@@ -1529,6 +1971,22 @@ class TdJsonTelegramClient(
         /** Pages of server search before an empty drive list is reported as truly empty. */
         const val HISTORY_ATTEMPTS = 4
         const val HISTORY_RETRY_MS = 1_200L
+        /**
+         * The drive holds files, photos and videos, and TDLib 1.8.66 has no filter covering all
+         * three: `searchMessagesFilterPhotoAndVideo` excludes documents and
+         * `searchMessagesFilterDocument` excludes the rest. An unfiltered search is the only
+         * single query that returns everything, and the message mapper drops whatever is not
+         * media, so text in a channel costs one page of parsing and nothing else.
+         */
+        const val HISTORY_FILTER = "searchMessagesFilterEmpty"
+
+        /** Photo and video share a filter; documents and animations need one query each. */
+        val COUNT_FILTERS = listOf(
+            "searchMessagesFilterDocument",
+            "searchMessagesFilterPhotoAndVideo",
+            "searchMessagesFilterAnimation",
+        )
+
         /** Above downloads: an upload the user just started should not queue behind a page fetch. */
         const val UPLOAD_PRIORITY = 32
 
@@ -1544,7 +2002,49 @@ class TdJsonTelegramClient(
         /** How long a drive request waits for the sign-in to finish. */
         val AUTH_WAIT: Duration = 30.seconds
         val UPLOAD_TIMEOUT: Duration = 1800.seconds
+
+        /**
+         * How long sign-in may take before the chat list is considered synced anyway.
+         *
+         * A freshly authorised session answers `getChats` with an empty vector while the server
+         * still streams the account's chats. Treating that empty answer as fact is what made the
+         * app create a second, empty drive on every launch, so scans wait for real content first.
+         */
+        val SYNC_WAIT: Duration = 20.seconds
+
+        /** Attempts and spacing of the `getChats` / `loadChats` poll above. */
+        const val SYNC_ATTEMPTS = 20
+        const val SYNC_POLL_MS = 1_000L
+
+        /**
+         * How long to wait for the data connection before polling the chat list anyway.
+         *
+         * Separate from [SYNC_WAIT] so the two waits cannot add up to a minute of silence: the
+         * connection either arrives quickly or the poll loop finds out on its own.
+         */
+        val CONNECTION_WAIT: Duration = 10.seconds
+
+        /**
+         * How many consecutive polls must report the same chat count before it is trusted.
+         *
+         * `loadChats` keeps answering Ok while pages are being delivered, so a drive sitting on a
+         * later page would look absent on the first non-empty answer. An unchanged count between
+         * two polls is the evidence that delivery has stopped.
+         */
+        const val SYNC_SETTLED_ROUNDS = 2
+
+        /**
+         * Retries for `getSupergroup` before an unrepresentable answer is taken as fact.
+         *
+         * A session seconds old has not cached the account's supergroups, so the first call lands
+         * on a 404 that means "not fetched yet", not "not yours".
+         */
+        const val OWNERSHIP_ATTEMPTS = 3
+        const val OWNERSHIP_RETRY_MS = 700L
     }
+
+    /** Whether this account owns a channel; UNKNOWN is "TDLib has not told us yet". */
+    private enum class Ownership { OWNER, NOT_OWNER, UNKNOWN }
 }
 
 // -------------------------------------------------------------------------------------------

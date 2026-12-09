@@ -1,5 +1,6 @@
 import SwiftUI
 import Shared
+import PhotosUI
 
 struct DrivesView: View {
     @EnvironmentObject private var model: AppModel
@@ -10,7 +11,7 @@ struct DrivesView: View {
         List {
             Section {
                 if model.drives.isEmpty {
-                    Text("No drives yet. A drive is a Telegram supergroup TeleDrive keeps your files in.")
+                    Text("还没有驱动器。驱动器是 TeleDrive 用来存放文件的 Telegram 频道。")
                         .foregroundStyle(.secondary)
                 }
                 ForEach(model.drives, id: \.chatId) { drive in
@@ -19,7 +20,7 @@ struct DrivesView: View {
                     } label: {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(drive.title)
-                            Text("\(drive.documentCount) files")
+                            Text("\(drive.documentCount) 个文件")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -33,9 +34,18 @@ struct DrivesView: View {
                         }
                     }
                 }
+            } footer: {
+                // Discovery now scans the account, so an empty list is a real answer, not a
+                // sign that the previous channel was skipped.
+                Text("下拉可重新扫描账号中的驱动器。在其他设备上创建的驱动器会自动出现。")
             }
             if let error = model.lastError {
                 Section { Text(error).foregroundStyle(.red) }
+            }
+            Section {
+                Text("版本 " + Bundle.main.versionString)
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
             }
         }
         .navigationTitle("TeleDrive")
@@ -50,14 +60,14 @@ struct DrivesView: View {
                 }
             }
         }
-        .alert("New drive", isPresented: $creating) {
-            TextField("Name", text: $name)
-            Button("Create") {
+        .alert("新建驱动器", isPresented: $creating) {
+            TextField("名称", text: $name)
+            Button("创建") {
                 model.createDrive(name) { message in
                     if let message { model.lastError = message }
                 }
             }
-            Button("Cancel", role: .cancel) {}
+            Button("取消", role: .cancel) {}
         }
         .task { model.refreshDrives() }
     }
@@ -71,6 +81,8 @@ struct FilesView: View {
     @State private var nextFrom: Int64 = 0
     @State private var loading = false
     @State private var showingImporter = false
+    @State private var pickingPhoto = false
+    @State private var pickedItem: PhotosPickerItem?
 
     var body: some View {
         List {
@@ -86,8 +98,20 @@ struct FilesView: View {
         .navigationTitle(drive.title)
         .toolbar {
             ToolbarItem(placement: .primaryAction) {
-                Button {
-                    showingImporter = true
+                // Two entry points on purpose. A single `fileImporter` can only ever open the
+                // Files browser: photo-library items are not files, so the album was unreachable
+                // no matter what content types were allowed.
+                Menu {
+                    Button {
+                        pickingPhoto = true
+                    } label: {
+                        Label("照片或视频", systemImage: "photo.on.rectangle")
+                    }
+                    Button {
+                        showingImporter = true
+                    } label: {
+                        Label("从“文件”中选择", systemImage: "folder")
+                    }
                 } label: {
                     Image(systemName: "plus")
                 }
@@ -96,26 +120,31 @@ struct FilesView: View {
         }
         .overlay {
             if model.uploadInProgress {
-                ProgressView("Uploading…")
+                ProgressView("正在上传…")
             }
+        }
+        .photosPicker(
+            isPresented: $pickingPhoto,
+            selection: $pickedItem,
+            matching: .any(of: [.images, .videos]),
+            photoLibrary: .shared()
+        )
+        .onChange(of: pickedItem) { item in
+            guard let item else { return }
+            pickedItem = nil
+            model.upload(picked: item, to: drive) { _ in }
         }
         .fileImporter(
             isPresented: $showingImporter,
-            // `.data` alone rejects most of what a phone actually holds: photos and videos live in
-            // the Photos library and are handed over as image/movie UTIs, which are not guaranteed
-            // to conform to public.data. That is why picking a picture did nothing at all.
+            // `.data` alone rejects most of what a phone actually holds. `.item` keeps documents,
+            // archives and anything else the Files app can hand over.
             allowedContentTypes: [.item],
             allowsMultipleSelection: false
         ) { result in
             guard case .success(let urls) = result, let url = urls.first else { return }
             let gotAccess = url.startAccessingSecurityScopedResource()
             defer { if gotAccess { url.stopAccessingSecurityScopedResource() } }
-            model.upload(url, to: drive) { [weak model] _ in
-                // Refresh the first page so the new file appears without a manual pull.
-                DispatchQueue.main.async {
-                    model?.reloadFirstPage = true
-                }
-            }
+            model.upload(url, to: drive) { _ in }
         }
         .refreshable { reload() }
         .task {
@@ -128,8 +157,8 @@ struct FilesView: View {
         .overlay {
             if files.isEmpty && !loading {
                 ContentUnavailableViewCompat(
-                    title: "Empty drive",
-                    message: "Files you add from the Telegram app will show up here."
+                    title: "驱动器是空的",
+                    message: "在 Telegram 里往这个频道发送的文件也会显示在这里。"
                 )
             }
         }
@@ -187,7 +216,11 @@ private struct FileRow: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(file.fileName).lineLimit(1)
+            HStack(spacing: 6) {
+                Image(systemName: iconName)
+                    .foregroundStyle(.secondary)
+                Text(file.fileName).lineLimit(1)
+            }
             HStack {
                 Text(sizeText).font(.caption).foregroundStyle(.secondary)
                 Spacer()
@@ -202,20 +235,29 @@ private struct FileRow: View {
         .padding(.vertical, 2)
     }
 
+    /// Photos and videos are now stored as such, so the row can say so instead of showing every
+    /// entry as a generic document.
+    private var iconName: String {
+        let mime = file.mimeType.lowercased()
+        if mime.hasPrefix("image/") { return "photo" }
+        if mime.hasPrefix("video/") { return "video" }
+        return "doc"
+    }
+
     @ViewBuilder
     private var action: some View {
         if let progress {
             if progress.isCompleted {
                 Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
             } else if progress.isDownloading {
-                Button("Cancel") { model.cancel(file) }.buttonStyle(.bordered)
+                Button("取消") { model.cancel(file) }.buttonStyle(.bordered)
             } else if progress.isFailed {
-                Button("Retry") { model.download(file) }.buttonStyle(.bordered)
+                Button("重试") { model.download(file) }.buttonStyle(.bordered)
             } else {
-                Button("Download") { model.download(file) }.buttonStyle(.bordered)
+                Button("下载") { model.download(file) }.buttonStyle(.bordered)
             }
         } else {
-            Button("Download") { model.download(file) }.buttonStyle(.bordered)
+            Button("下载") { model.download(file) }.buttonStyle(.bordered)
         }
     }
 

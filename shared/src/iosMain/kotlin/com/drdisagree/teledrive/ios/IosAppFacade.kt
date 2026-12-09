@@ -12,6 +12,7 @@ import com.drdisagree.teledrive.core.telegram.TelegramClient
 import com.drdisagree.teledrive.core.telegram.TelegramConnectionState
 import com.drdisagree.teledrive.core.telegram.TelegramCredentials
 import com.drdisagree.teledrive.core.telegram.TelegramDownloadEvent
+import com.drdisagree.teledrive.core.telegram.TelegramMediaKind
 import com.drdisagree.teledrive.core.telegram.TelegramUser
 import com.drdisagree.teledrive.core.telegram.tdjson.CInteropTdJsonTransport
 import com.drdisagree.teledrive.core.telegram.tdjson.TdJsonTelegramClient
@@ -444,11 +445,41 @@ class IosAppFacade(
     /**
      * Uploads one local file into a drive chat. Progress is not bridged: the shell refreshes the
      * list once this completes, which matches how the upstream app behaves after a send.
+     *
+     * [mimeType] decides how Telegram stores the file. Sending everything as a document is what
+     * made pictures and videos appear not to have uploaded at all: they landed as attachments, so
+     * no preview and no streaming, and the drive's photo/video search never saw them. An empty
+     * type keeps the old behaviour rather than guessing.
+     *
+     * [width], [height] and [durationSeconds] are measured by the shell, because only it can decode
+     * the asset. Zero means unknown, which Telegram accepts and fills in server-side.
      */
+    fun uploadFile(
+        localPath: String,
+        fileName: String,
+        mimeType: String,
+        width: Int,
+        height: Int,
+        durationSeconds: Int,
+        chatId: Long,
+        onResult: (String?) -> Unit,
+    ) = unitCall(onResult) {
+        client.uploadMedia(
+            chatId = chatId,
+            localPath = localPath,
+            fileName = fileName,
+            mimeType = mimeType,
+            caption = "",
+            kind = TelegramMediaKind.fromMimeType(mimeType),
+            width = width,
+            height = height,
+            durationSeconds = durationSeconds,
+        ).collect { }
+    }
+
+    /** Kept for callers that have no MIME type at hand; never a photo or a video. */
     fun uploadFile(localPath: String, fileName: String, chatId: Long, onResult: (String?) -> Unit) =
-        unitCall(onResult) {
-            client.uploadDocument(chatId, localPath, fileName, "application/octet-stream", "").collect { }
-        }
+        uploadFile(localPath, fileName, "", 0, 0, 0, chatId, onResult)
 
     fun cancelDownload(remoteFileId: String) {
         activeDownloads.remove(remoteFileId)?.cancel()

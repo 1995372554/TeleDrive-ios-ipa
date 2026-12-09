@@ -92,6 +92,41 @@ interface TelegramClient {
         thumbnailPath: String? = null
     ): Flow<TelegramUploadEvent>
 
+    /**
+     * Uploads one file as a real Telegram photo, video or document.
+     *
+     * The kind decides the TDLib content type: `inputMessagePhoto` for images, `inputMessageVideo`
+     * for videos, `inputMessageDocument` otherwise. Everything used to go out as a document, which
+     * is why pictures and videos never rendered as media and never appeared under the photo or
+     * video filters - the drive looked like it had dropped them.
+     *
+     * [width] and [height] are only used for photos and videos; pass 0 when unknown and TDLib will
+     * let the server fill them in. [durationSeconds] is video-only.
+     *
+     * The default implementation keeps the Android and desktop clients compiling: they only speak
+     * the TDLib API through generated bindings and have their own media paths, so they fall back to
+     * a plain document upload instead of implementing this.
+     */
+    fun uploadMedia(
+        chatId: Long,
+        localPath: String,
+        fileName: String,
+        mimeType: String,
+        caption: String,
+        kind: TelegramMediaKind,
+        width: Int = 0,
+        height: Int = 0,
+        durationSeconds: Int = 0,
+        thumbnailPath: String? = null
+    ): Flow<TelegramUploadEvent> = uploadDocument(
+        chatId = chatId,
+        localPath = localPath,
+        fileName = fileName,
+        mimeType = mimeType,
+        caption = caption,
+        thumbnailPath = thumbnailPath,
+    )
+
     /** Telegram stores one copy server side, so this costs no upload bandwidth. */
     suspend fun copyDocument(
         chatId: Long,

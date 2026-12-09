@@ -37,7 +37,8 @@ struct ContainerPaths {
     }
 }
 
-/// Root key for all derived keys, held in the keychain under a single account.
+/// Root key for all derived keys, held in the keychain under a single account and mirrored into
+/// the app container.
 ///
 /// The key is base64 text, not bytes. Handing Kotlin a `KotlinByteArray` would mean coding against
 /// its Swift initialiser and subscript, which cannot be verified without Xcode; a `String` crosses
@@ -48,23 +49,52 @@ enum KeychainStore {
 
     enum KeychainError: LocalizedError {
         case status(OSStatus)
+        case mirrorUnavailable
 
         var errorDescription: String? {
             switch self {
             case .status(let code): return "Keychain error \(code)"
+            case .mirrorUnavailable: return "容器目录不可用"
             }
         }
     }
 
     /// Base64 of the stored root key, or nil when nothing usable is stored.
+    ///
+    /// The keychain is tried first because it is the copy that survives an app update without a
+    /// writable container. It is NOT enough on its own: a keychain item is bound to the signing
+    /// identity that created it, so re-signing the same build with a different certificate (a
+    /// side-loaded .ipa, a re-installed ad-hoc build) makes `SecItemCopyMatching` return
+    /// `errSecMissingEntitlement` or nothing at all. Reading only the keychain therefore loses the
+    /// key on every reinstall, which rotates the TDLib database key and forces a fresh log-in. The
+    /// container mirror keeps the same key across those reinstalls, because the container is kept
+    /// by the system when an app is reinstalled over itself.
     static func loadRootKey() -> String? {
-        guard let data = read() else { return nil }
-        return String(data: data, encoding: .utf8)
+        if let data = read(), let text = String(data: data, encoding: .utf8), !text.isEmpty {
+            // Backfill the mirror. An install that predates the mirror has a keychain copy only,
+            // and the next reinstall would rotate the key before this code ever ran twice.
+            if readMirror() != text { try? writeMirror(text) }
+            return text
+        }
+        // Keychain miss: fall back to the container mirror and, when it has a value, put it back
+        // into the keychain so the next launch takes the fast path again.
+        guard let text = readMirror(), !text.isEmpty else { return nil }
+        try? writeKeychain(text)
+        return text
     }
 
-    /// Persists the key. Called at launch with a freshly minted value and again whenever the
-    /// facade reports that it had to replace an unreadable one.
+    /// Persists the key to both places, so a later reinstall can recover it from the container even
+    /// when the keychain copy is unusable under the new signing identity.
+    ///
+    /// The mirror is written first and is the only failure that propagates: the keychain add can
+    /// fail outright on a side-loaded build (no keychain-access-groups entitlement), and aborting
+    /// there would be exactly the unrecoverable state this method prevents.
     static func storeRootKey(_ base64: String) throws {
+        try writeMirror(base64)
+        try? writeKeychain(base64)
+    }
+
+    private static func writeKeychain(_ base64: String) throws {
         let attributes: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -92,12 +122,49 @@ enum KeychainStore {
               let data = item as? Data else { return nil }
         return data
     }
+
+    // MARK: - Container mirror
+
+    /// The mirror lives next to the TDLib session database, inside Application Support.
+    ///
+    /// Not in Documents: the Files app can see and delete that directory, and a stray delete would
+    /// reproduce the log-in reset this file exists to prevent.
+    private static var mirrorURL: URL? {
+        let fm = FileManager.default
+        guard let support = try? fm.url(
+            for: .applicationSupportDirectory,
+            in: .userDomainMask,
+            appropriateFor: nil,
+            create: true
+        ) else { return nil }
+        let directory = support.appendingPathComponent("TeleDrive", isDirectory: true)
+        return directory.appendingPathComponent("root-key.v1", isDirectory: false)
+    }
+
+    private static func readMirror() -> String? {
+        guard let url = mirrorURL,
+              let data = try? Data(contentsOf: url),
+              let text = String(data: data, encoding: .utf8) else { return nil }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func writeMirror(_ base64: String) throws {
+        guard let url = mirrorURL else { throw KeychainError.mirrorUnavailable }
+        let fm = FileManager.default
+        try fm.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        // Complete protection encrypts the file whenever the device is locked, which is the same
+        // window in which the keychain item is readable, so the two copies have equal exposure.
+        try Data(base64.utf8).write(to: url, options: [.atomic, .completeFileProtection])
+    }
 }
 
 extension Bundle {
     var versionString: String {
-        let short = infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.6.0"
-        let build = infoDictionary?["CFBundleVersion"] as? String ?? "11"
+        let short = infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.7.0"
+        let build = infoDictionary?["CFBundleVersion"] as? String ?? "12"
         return "\(short) (\(build))"
     }
 }

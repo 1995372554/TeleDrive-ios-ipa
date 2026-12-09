@@ -1,5 +1,9 @@
 import SwiftUI
 import Shared
+import AVFoundation
+import PhotosUI
+import UniformTypeIdentifiers
+import UIKit
 
 @main
 struct TeleDriveApp: App {
@@ -199,9 +203,111 @@ final class AppModel: ObservableObject {
 
     /// Uploads one local file into a drive. The file must already be readable in this
     /// process (the file importer hands over a security-scoped URL; copy it into tmp first).
+    ///
+    /// The MIME type is worked out here rather than in Kotlin: only this side sees the UTType,
+    /// and Telegram stores photos, videos and documents in separate buckets. Sending a picture as
+    /// `application/octet-stream` is what made it arrive as an attachment with no preview.
     func upload(_ sourceURL: URL, to drive: DriveSnapshot, done: @escaping (String?) -> Void) {
+        let mime = UTType(filenameExtension: sourceURL.pathExtension)?.preferredMIMEType
+            ?? "application/octet-stream"
+        copyAndUpload(sourceURL: sourceURL,
+                      fileName: sourceURL.lastPathComponent,
+                      mimeType: mime,
+                      to: drive,
+                      done: done)
+    }
+
+    /// Uploads an item picked from the photo library.
+    ///
+    /// Photos and videos live in the library and are not files on disk, which is why a
+    /// `fileImporter` cannot see them at all - it opens the Files browser and nothing else. The
+    /// picker hands over the bytes instead, and the item's own UTType decides the media kind.
+    func upload(picked item: PhotosPickerItem, to drive: DriveSnapshot, done: @escaping (String?) -> Void) {
+        Task { @MainActor in
+            uploadInProgress = true
+            do {
+                guard let data = try await item.loadTransferable(type: Data.self) else {
+                    uploadInProgress = false
+                    done("无法读取所选的照片或视频。")
+                    return
+                }
+                let type = item.supportedContentTypes.first
+                let isVideo = type?.conforms(to: .movie) ?? false
+                var ext = type?.preferredFilenameExtension ?? (isVideo ? "mov" : "jpg")
+                var mime = type?.preferredMIMEType ?? (isVideo ? "video/quicktime" : "image/jpeg")
+                var payload = data
+
+                // iPhones capture HEIC by default, and Telegram's photo pipeline only takes JPEG:
+                // a HEIC sent as `inputMessagePhoto` is rejected or silently demoted, so the user
+                // sees an upload that never lands. Re-encode any non-JPEG still image to JPEG here,
+                // where UIKit can decode it, and let the bytes drive the name and MIME type.
+                if !isVideo && mime != "image/jpeg" {
+                    if let image = UIImage(data: data),
+                       let jpeg = image.jpegData(compressionQuality: 0.92) {
+                        payload = jpeg
+                        ext = "jpg"
+                        mime = "image/jpeg"
+                    }
+                }
+
+                // A stable, descriptive name: Telegram shows the file name in the drive list, and
+                // a UUID would tell the user nothing.
+                let stamp = Int(Date().timeIntervalSince1970)
+                let name = (isVideo ? "VID" : "IMG") + "_\(stamp)." + ext
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+                try payload.write(to: url)
+
+                let size = await Self.measure(url: url, data: payload, isVideo: isVideo)
+                sendUpload(localPath: url.path,
+                           fileName: name,
+                           mimeType: mime,
+                           width: size.width,
+                           height: size.height,
+                           duration: size.duration,
+                           to: drive,
+                           done: done)
+            } catch {
+                uploadInProgress = false
+                done(error.localizedDescription)
+            }
+        }
+    }
+
+    /// Decodes just enough to tell Telegram the pixel size and video length. Zero means unknown;
+    /// Telegram accepts that and fills it in server-side.
+    private static func measure(url: URL,
+                                data: Data,
+                                isVideo: Bool) async -> (width: Int32, height: Int32, duration: Int32) {
+        if isVideo {
+            let asset = AVURLAsset(url: url)
+            var width: Int32 = 0
+            var height: Int32 = 0
+            var duration: Int32 = 0
+            if let track = try? await asset.loadTracks(withMediaType: .video).first {
+                if let natural = try? await track.load(.naturalSize) {
+                    width = Int32(natural.width)
+                    height = Int32(natural.height)
+                }
+            }
+            if let length = try? await asset.load(.duration) {
+                let seconds = CMTimeGetSeconds(length)
+                if seconds.isFinite && seconds > 0 { duration = Int32(seconds.rounded()) }
+            }
+            return (width, height, duration)
+        }
+        if let image = UIImage(data: data) {
+            return (Int32(image.size.width), Int32(image.size.height), 0)
+        }
+        return (0, 0, 0)
+    }
+
+    private func copyAndUpload(sourceURL: URL,
+                               fileName: String,
+                               mimeType: String,
+                               to drive: DriveSnapshot,
+                               done: @escaping (String?) -> Void) {
         let copyURL = FileManager.default.temporaryDirectory
-            .appendingPathComponent(sourceURL.lastPathComponent)
+            .appendingPathComponent(fileName)
         do {
             try? FileManager.default.removeItem(at: copyURL)
             try FileManager.default.copyItem(at: sourceURL, to: copyURL)
@@ -210,9 +316,34 @@ final class AppModel: ObservableObject {
             return
         }
         uploadInProgress = true
+        sendUpload(localPath: copyURL.path,
+                   fileName: fileName,
+                   mimeType: mimeType,
+                   width: 0,
+                   height: 0,
+                   duration: 0,
+                   to: drive,
+                   done: done)
+    }
+
+    /// Single upload path. Both entry points end here, so the progress flag, the error surface and
+    /// the post-upload refresh cannot drift apart between them.
+    private func sendUpload(localPath: String,
+                            fileName: String,
+                            mimeType: String,
+                            width: Int32,
+                            height: Int32,
+                            duration: Int32,
+                            to drive: DriveSnapshot,
+                            done: @escaping (String?) -> Void) {
+        uploadInProgress = true
         facade?.uploadFile(
-            localPath: copyURL.path,
-            fileName: sourceURL.lastPathComponent,
+            localPath: localPath,
+            fileName: fileName,
+            mimeType: mimeType,
+            width: width,
+            height: height,
+            durationSeconds: duration,
             chatId: drive.chatId,
             onResult: { [weak self] message in
                 DispatchQueue.main.async {
@@ -221,6 +352,7 @@ final class AppModel: ObservableObject {
                         self?.lastError = message
                     } else {
                         // The new message exists server-side; reload the first page so it shows.
+                        self?.reloadFirstPage = true
                         self?.refreshDrives()
                     }
                     done(message)
