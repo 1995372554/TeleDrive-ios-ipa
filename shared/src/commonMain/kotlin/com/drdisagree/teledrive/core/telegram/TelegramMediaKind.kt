@@ -21,8 +21,11 @@ enum class TelegramMediaKind {
          *
          * The MIME type wins over the extension because iOS hands photo-library assets over with
          * an accurate type but an invented filename such as `IMG_0001.HEIC`. A file with no type
-         * at all is treated as a document: guessing `image/*` from an extension has already caused
-         * a PDF named `scan.jpg` to be rejected by Telegram's photo validator.
+         * at all is treated as a document: guessing a picture type from an extension has already
+         * caused a PDF named `scan.jpg` to be rejected by Telegram's photo validator.
+         *
+         * A block comment cannot contain a slash-star pair, not even inside backticks: Kotlin
+         * nests block comments, so the nested comment swallows the rest of the file.
          */
         fun fromMimeType(mimeType: String?): TelegramMediaKind {
             val normalised = mimeType?.trim()?.lowercase().orEmpty()
