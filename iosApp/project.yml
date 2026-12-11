@@ -28,6 +28,9 @@ targets:
         PRODUCT_NAME: TeleDrive
         INFOPLIST_FILE: Resources/Info.plist
         GENERATE_INFOPLIST_FILE: NO
+        # The catalog is compiled by actool; without these two the app ships with no
+        # icon at all and the home screen draws the blank placeholder.
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         TARGETED_DEVICE_FAMILY: "1,2"
         # The Kotlin framework is static, so it is linked rather than embedded.
         # Release, not debug: a Debug xcodebuild now emits TeleDrive.debug.dylib
