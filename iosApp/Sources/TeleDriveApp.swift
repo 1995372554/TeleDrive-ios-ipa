@@ -32,15 +32,42 @@ final class AppModel: ObservableObject {
     @Published var connection: ConnectionSnapshot?
     @Published var drives: [DriveSnapshot] = []
     @Published var downloads: [DownloadSnapshot] = []
+    /// One row per transfer, so a multi-file pick shows a bar per file and only the failed one
+    /// offers a retry. Replaces the single `uploadInProgress` flag, which could not say which
+    /// file was moving and gave up entirely on the first failure.
+    @Published var uploads: [UploadSnapshot] = []
+    /// Each drive's file list, owned here rather than in the view.
+    ///
+    /// The list has to survive a view being torn down and re-created, and it has to be updated by
+    /// the facade when an upload lands - neither is possible with state the view owns. This is
+    /// also what makes the cached page appear the instant a drive is opened.
+    @Published var filesByChat: [Int64: [FileSnapshot]] = [:]
+    /// Next page cursor per drive, -1 meaning "no more pages".
+    ///
+    /// The facade reports the cursor through its own result callback, but the view cannot hold a
+    /// completion handler across a rebuild, so the value is mirrored here.
+    @Published var nextFromByChat: [Int64: Int64] = [:]
     @Published var lastError: String?
     @Published var lastSavedPath: String?
+    /// File names this device has just sent, per drive.
+    ///
+    /// The list scrolls to the top only when the new head is one of these. A plain refresh also
+    /// moves the head - another device added something - and jumping the list under the user's
+    /// finger in that case reads as a bug, so the two cases have to be told apart.
+    ///
+    /// The name is used rather than the message id because the id does not exist yet when the
+    /// upload starts, and it is consumed (removed) as soon as it matches the head, so a stale
+    /// entry cannot affect a later refresh.
+    @Published var pendingUploadNames: [Int64: [String]] = [:]
     /// Chat ids of the user's storage drives. TDLib keeps no notion of "my storage chats",
     /// so the shell owns the list, persists it, and hands it back on refresh.
     @Published var driveIds: [Int64] = []
-    /// Set while an upload is in flight; DrivesView shows the state instead of a silent gap.
-    @Published var uploadInProgress = false
-    /// FilesView consumes this to reload its first page after an upload lands.
-    @Published var reloadFirstPage = false
+    /// True while any transfer is running; the picker buttons use it to stay disabled.
+    ///
+    /// Derived from the rows rather than tracked separately, so a transfer that fails cannot
+    /// leave the flag stuck on and permanently disable the upload buttons - which is exactly what
+    /// happened when this was a Bool set before the send and cleared only on success.
+    var uploadInProgress: Bool { uploads.contains { $0.isUploading } }
 
     private var facade: IosAppFacade?
     /// Held so the observer outlives the call that registered it and cannot be deallocated
@@ -155,11 +182,41 @@ final class AppModel: ObservableObject {
     // ---- drives and files -----------------------------------------------------------------
 
     func refreshDrives() {
+        // Restores the previously discovered drives from disk before touching the network, so the
+        // list is on screen immediately instead of after a full account scan. The scan still runs;
+        // it only recomputes counts whose cache has aged out.
+        let cached = facade?.cachedDrives() ?? []
+        if !cached.isEmpty && drives.isEmpty {
+            drives = cached
+        }
         // Passes the remembered ids as a hint and still searches, so a drive created on another
         // platform shows up even though this install has never seen its chat id.
         // Kotlin's List<Long> bridges as [KotlinLong]; [Int64] is not accepted implicitly.
         let chatIds: [KotlinLong] = driveIds.map { KotlinLong(value: $0) }
-        facade?.refreshDrives(chatIds: chatIds, onResult: { [weak self] message in
+        facade?.refreshDrivesCached(chatIds: chatIds, forceRecount: false, onResult: { [weak self] message in
+            if let message { self?.lastError = message }
+        })
+    }
+
+    /// Pull-to-refresh: recounts every drive, which is the only way a stale count gets corrected
+    /// without reopening the app.
+    func recountDrives() {
+        let chatIds: [KotlinLong] = driveIds.map { KotlinLong(value: $0) }
+        facade?.refreshDrivesCached(chatIds: chatIds, forceRecount: true, onResult: { [weak self] message in
+            if let message { self?.lastError = message }
+        })
+    }
+
+    /// Recounts one drive after its contents changed.
+    ///
+    /// The bulk refresh deliberately skips drives whose count is still fresh, which is what makes
+    /// a cold start cheap. An upload or a delete makes that stored number wrong while it is still
+    /// well inside the freshness window, so the affected drive is asked for by name instead of
+    /// waiting out the expiry.
+    func recountDrive(_ chatId: Int64) {
+        facade?.refreshDrivesCached(chatIds: [KotlinLong(value: chatId)],
+                                    forceRecount: true,
+                                    onResult: { [weak self] message in
             if let message { self?.lastError = message }
         })
     }
@@ -174,11 +231,94 @@ final class AppModel: ObservableObject {
         saveDriveIds()
     }
 
-    /// Pages one drive. `fromMessageId` 0 starts from the newest message.
-    func loadFiles(chatId: Int64,
-                   fromMessageId: Int64,
-                   done: @escaping (FilePageSnapshot?, String?) -> Void) {
-        facade?.listFiles(chatId: chatId, fromMessageId: fromMessageId, limit: 50, onResult: done)
+    /// Opens a drive's file list.
+    ///
+    /// The result arrives through [onFilesChanged] rather than a completion handler, because the
+    /// list is now owned by the model: the facade inserts an uploaded file into it directly, and a
+    /// view-owned array could not be updated that way. `fromMessageId` 0 means "first page", which
+    /// is served from the cache before the network is asked anything.
+    func loadFiles(chatId: Int64, fromMessageId: Int64, done: (() -> Void)? = nil) {
+        facade?.listFiles(chatId: chatId, fromMessageId: fromMessageId, limit: 50, onResult: { [weak self] page, message in
+            guard let self else { done?(); return }
+            if let message {
+                self.lastError = message
+            } else {
+                // 0 means "nothing below this page"; the list uses it to stop asking.
+                self.nextFromByChat[chatId] = page?.nextFromMessageId ?? 0
+            }
+            done?()
+        })
+    }
+
+    /// The cursor the list should pass to its next page request, 0 when there is nothing left.
+    func nextFrom(for chatId: Int64) -> Int64 {
+        nextFromByChat[chatId] ?? 0
+    }
+
+    /// The list already known for [chatId], for a view that has just appeared.
+    func files(for chatId: Int64) -> [FileSnapshot] {
+        filesByChat[chatId] ?? []
+    }
+
+    /// Telegram's own preview for a file. Returns nil for anything without one.
+    ///
+    /// Kotlin hands back base64 text, not bytes: a `KotlinByteArray` cannot be read from Swift
+    /// without a subscript spelling that only fails at build time.
+    func thumbnail(chatId: Int64,
+                   messageId: Int64,
+                   done: @escaping (Data?) -> Void) {
+        facade?.loadThumbnail(chatId: chatId, messageId: messageId) { encoded, _ in
+            guard let encoded, let data = Data(base64Encoded: encoded), !data.isEmpty else {
+                done(nil)
+                return
+            }
+            done(data)
+        }
+    }
+
+    /// Deletes files from a drive. The caller has already confirmed; this does not ask again.
+    func deleteFiles(_ files: [FileSnapshot], chatId: Int64, done: @escaping (String?) -> Void) {
+        let ids: [KotlinLong] = files.map { KotlinLong(value: $0.messageId) }
+        facade?.deleteFiles(chatId: chatId, messageIds: ids, onResult: done)
+    }
+
+    /// Retries a failed transfer without asking the user to pick the file again.
+    func retryUpload(_ upload: UploadSnapshot) {
+        // Re-armed here as well: a retry that succeeds should scroll the list exactly like a
+        // first attempt, and the earlier marker was consumed (or never consumed) already.
+        noteUploadStarted(chatId: upload.chatId, fileName: upload.fileName)
+        facade?.retryUpload(localId: upload.localId, onResult: { [weak self] message in
+            if let message { self?.lastError = message }
+        })
+    }
+
+    /// Records that this device started sending [fileName] into [chatId].
+    ///
+    /// The message id is not known yet - Telegram assigns it - so the name is what the list can
+    /// match against once the new row actually arrives.
+    func noteUploadStarted(chatId: Int64, fileName: String) {
+        var names = pendingUploadNames[chatId] ?? []
+        names.append(fileName)
+        // Bounded on purpose. A marker whose file never becomes the head (another device posted
+        // in between) would otherwise sit here forever and could scroll the list for an unrelated
+        // row much later.
+        if names.count > 8 { names.removeFirst(names.count - 8) }
+        pendingUploadNames[chatId] = names
+    }
+
+    /// True when [fileName] was uploaded by this device and has not been scrolled to yet.
+    ///
+    /// Consumes the marker, so one upload causes at most one scroll.
+    func consumeUploadMarker(chatId: Int64, fileName: String) -> Bool {
+        guard var names = pendingUploadNames[chatId],
+              let index = names.firstIndex(of: fileName) else { return false }
+        names.remove(at: index)
+        pendingUploadNames[chatId] = names
+        return true
+    }
+
+    func dismissUpload(_ upload: UploadSnapshot) {
+        facade?.dismissUpload(localId: upload.localId)
     }
 
     func createDrive(_ label: String, done: @escaping (String?) -> Void) {
@@ -224,10 +364,8 @@ final class AppModel: ObservableObject {
     /// picker hands over the bytes instead, and the item's own UTType decides the media kind.
     func upload(picked item: PhotosPickerItem, to drive: DriveSnapshot, done: @escaping (String?) -> Void) {
         Task { @MainActor in
-            uploadInProgress = true
             do {
                 guard let data = try await item.loadTransferable(type: Data.self) else {
-                    uploadInProgress = false
                     done("无法读取所选的照片或视频。")
                     return
                 }
@@ -267,7 +405,6 @@ final class AppModel: ObservableObject {
                            to: drive,
                            done: done)
             } catch {
-                uploadInProgress = false
                 done(error.localizedDescription)
             }
         }
@@ -315,7 +452,6 @@ final class AppModel: ObservableObject {
             done(error.localizedDescription)
             return
         }
-        uploadInProgress = true
         sendUpload(localPath: copyURL.path,
                    fileName: fileName,
                    mimeType: mimeType,
@@ -326,8 +462,13 @@ final class AppModel: ObservableObject {
                    done: done)
     }
 
-    /// Single upload path. Both entry points end here, so the progress flag, the error surface and
-    /// the post-upload refresh cannot drift apart between them.
+    /// Single upload path. Both entry points end here, so the progress row, the error surface and
+    /// the post-upload insertion cannot drift apart between them.
+    ///
+    /// Nothing reloads after a successful send. The facade inserts the new file into
+    /// [filesByChat] and pushes it through [onFilesChanged], which is what makes it appear without
+    /// a relaunch; refetching the first page here instead would be both slower and, before the
+    /// cache existed, the reason the file seemed missing until the app was reopened.
     private func sendUpload(localPath: String,
                             fileName: String,
                             mimeType: String,
@@ -336,8 +477,14 @@ final class AppModel: ObservableObject {
                             duration: Int32,
                             to drive: DriveSnapshot,
                             done: @escaping (String?) -> Void) {
-        uploadInProgress = true
+        // Unique per transfer, not per file: sending the same asset twice is legitimate and the
+        // two rows must stay distinguishable while both are in flight.
+        let localId = UUID().uuidString
+        // Set before the send starts, not after it returns: the marker is what tells the list,
+        // once the new row appears, that it should scroll to it.
+        noteUploadStarted(chatId: drive.chatId, fileName: fileName)
         facade?.uploadFile(
+            localId: localId,
             localPath: localPath,
             fileName: fileName,
             mimeType: mimeType,
@@ -346,17 +493,14 @@ final class AppModel: ObservableObject {
             durationSeconds: duration,
             chatId: drive.chatId,
             onResult: { [weak self] message in
-                DispatchQueue.main.async {
-                    self?.uploadInProgress = false
-                    if let message {
-                        self?.lastError = message
-                    } else {
-                        // The new message exists server-side; reload the first page so it shows.
-                        self?.reloadFirstPage = true
-                        self?.refreshDrives()
-                    }
-                    done(message)
+                if let message {
+                    self?.lastError = message
+                } else {
+                    // The count beside the drive name is now one too low. Only this drive is asked
+                    // for: `refreshDrives()` would rescan the whole account on every upload.
+                    self?.recountDrive(drive.chatId)
                 }
+                done(message)
             }
         )
     }
@@ -404,6 +548,14 @@ final class AppModel: ObservableObject {
 
         func onDownloadsChanged(downloads: [DownloadSnapshot]) {
             Task { @MainActor in model?.downloads = downloads }
+        }
+
+        func onUploadsChanged(uploads: [UploadSnapshot]) {
+            Task { @MainActor in model?.uploads = uploads }
+        }
+
+        func onFilesChanged(chatId: Int64, files: [FileSnapshot]) {
+            Task { @MainActor in model?.filesByChat[chatId] = files }
         }
     }
 }

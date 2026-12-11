@@ -584,13 +584,20 @@ class TdJsonTelegramClient(
      * answer comes from Telegram itself, so the hint is merged with a server search and a scan of
      * both chat lists. Without that, a drive created by the Android build is invisible here.
      */
-    override suspend fun listStorageChannels(knownChatIds: List<Long>): List<StorageChannel> {
+    override suspend fun listStorageChannels(
+        knownChatIds: List<Long>,
+        recountChatIds: Set<Long>?,
+    ): List<StorageChannel> {
         awaitAuthorized()
 
         val remembered = knownChatIds.toSet()
         // The remembered ids get the expensive marker check: that is the only way a drive the
         // user renamed on another platform stays recognised.
-        val known = validateCandidates(remembered, allowNonDriveTitle = true)
+        val known = validateCandidates(
+            remembered,
+            allowNonDriveTitle = true,
+            recountChatIds = recountChatIds,
+        )
         val knownIds = known.map { it.chatId }.toHashSet()
 
         val candidates = LinkedHashSet<Long>()
@@ -674,8 +681,9 @@ class TdJsonTelegramClient(
     private suspend fun validateCandidates(
         candidates: Set<Long>,
         allowNonDriveTitle: Boolean,
+        recountChatIds: Set<Long>? = null,
     ): List<StorageChannel> = candidates.mapNotNull { chatId ->
-        runCatching { channelOf(chatId, allowNonDriveTitle) }
+        runCatching { channelOf(chatId, allowNonDriveTitle, recountChatIds) }
             .onFailure { SafeLog.w(TAG, "channelOf($chatId) threw: " + (it.message ?: it::class.simpleName)) }
             .getOrNull()
     }
@@ -690,7 +698,11 @@ class TdJsonTelegramClient(
      * description, and TDLib does not return that description from `getChat`, so a drive whose
      * marker is missing or unreadable fails here and nowhere else.
      */
-    private suspend fun channelOf(chatId: Long, allowNonDriveTitle: Boolean = false): StorageChannel? {
+    private suspend fun channelOf(
+        chatId: Long,
+        allowNonDriveTitle: Boolean = false,
+        recountChatIds: Set<Long>? = null,
+    ): StorageChannel? {
         val chat = engine.send(
             TdRequestBuilder("getChat").num("chat_id", chatId),
             allowError = true,
@@ -747,10 +759,18 @@ class TdJsonTelegramClient(
             ?.objOrNull("local")
             ?.stringOrNull("path")
             ?.takeIf { it.isNotEmpty() }
+        // A caller that already holds a cached count leaves this id out of recountChatIds; the
+        // count then stays -1 so the caller can tell "not measured" from "measured as zero" and
+        // keep showing the number it had instead of flashing a 0.
+        val counted = when {
+            recountChatIds == null -> safeDocumentCount(chatId)
+            chatId in recountChatIds -> safeDocumentCount(chatId)
+            else -> -1
+        }
         return StorageChannel(
             chatId = chatId,
             title = title,
-            documentCount = safeDocumentCount(chatId),
+            documentCount = counted,
             photoPath = photo,
         )
     }
@@ -1615,6 +1635,19 @@ class TdJsonTelegramClient(
         downloadedFileIds.remove(fileId)
     }
 
+    /**
+     * Telegram's own preview for one message, as encoded bytes.
+     *
+     * Every media kind keeps its preview somewhere different, and there is no `smallest` on a
+     * `photo` - a photo only lists `sizes: vector<photoSize>`, each carrying its own `photo:file`.
+     * Reading `photo.smallest` therefore always answered null and no row ever had a preview.
+     *
+     * The favourite is the smallest size that is still at least [THUMBNAIL_MIN_EDGE] across: the
+     * tiny first entry is a few pixels wide and looks like a colour wash once a row scales it up,
+     * while the largest entry is the original photo and downloading it just to draw 56pt would
+     * pull megabytes. Videos, animations and documents carry a `thumbnail` field instead, whose
+     * own `file` is the JPEG frame Telegram generated.
+     */
     override suspend fun fetchThumbnail(chatId: Long, messageId: Long): ByteArray? {
         val message = runCatching {
             engine.send(
@@ -1623,8 +1656,30 @@ class TdJsonTelegramClient(
                     .num("message_id", messageId),
             )
         }.getOrNull() ?: return null
-        val photo = message.objOrNull("content")?.objOrNull("photo") ?: return null
-        val fileId = photo.objOrNull("smallest")?.intOrNull("id") ?: return null
+        val content = message.objOrNull("content") ?: return null
+
+        // Each branch yields a `file` object, which is the only shape that carries `id`.
+        val fileId = when (content.typeName()) {
+            "messagePhoto" -> {
+                val sizes = content.objOrNull("photo")
+                    ?.arrayOrNull("sizes")
+                    ?.asObjects()
+                    .orEmpty()
+                val preferred = sizes
+                    .filter { (it.intOrNull("width") ?: 0) >= THUMBNAIL_MIN_EDGE }
+                    .minByOrNull { it.intOrNull("width") ?: Int.MAX_VALUE }
+                    ?: sizes.minByOrNull { it.intOrNull("width") ?: Int.MAX_VALUE }
+                preferred?.objOrNull("photo")
+            }
+
+            // Each of these nests the preview one level down, next to the full `file`.
+            "messageVideo" -> content.objOrNull("video")?.objOrNull("thumbnail")?.objOrNull("file")
+            "messageAnimation" -> content.objOrNull("animation")?.objOrNull("thumbnail")?.objOrNull("file")
+            "messageDocument" -> content.objOrNull("document")?.objOrNull("thumbnail")?.objOrNull("file")
+
+            else -> null
+        }?.intOrNull("id") ?: return null
+
         val path = downloadAndWait(fileId, PREVIEW_PRIORITY) ?: return null
         return readFile(path)
     }
@@ -1948,6 +2003,15 @@ class TdJsonTelegramClient(
         const val STREAM_PRIORITY = 16
         const val POLL_INTERVAL_MS = 250L
         const val DOWNLOAD_TIMEOUT_MS = 300_000L
+
+        /**
+         * Smallest acceptable preview edge, in pixels.
+         *
+         * A row draws the preview at 56pt, so on a 3x phone that is ~168px. Telegram's first
+         * photo size is typically 90px wide - visibly soft once scaled up - while the next size is
+         * usually around 320px and only a few kilobytes.
+         */
+        const val THUMBNAIL_MIN_EDGE = 160
         /** Title every drive of this account carries; the app finds drives by it. */
         const val STORAGE_TITLE = "TeleDrive"
 

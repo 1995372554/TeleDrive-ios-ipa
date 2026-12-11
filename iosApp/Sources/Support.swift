@@ -163,8 +163,8 @@ enum KeychainStore {
 
 extension Bundle {
     var versionString: String {
-        let short = infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.7.0"
-        let build = infoDictionary?["CFBundleVersion"] as? String ?? "12"
+        let short = infoDictionary?["CFBundleShortVersionString"] as? String ?? "1.8.0"
+        let build = infoDictionary?["CFBundleVersion"] as? String ?? "13"
         return "\(short) (\(build))"
     }
 }

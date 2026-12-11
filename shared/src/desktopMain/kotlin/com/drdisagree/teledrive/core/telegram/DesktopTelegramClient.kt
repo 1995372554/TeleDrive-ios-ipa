@@ -637,7 +637,10 @@ class DesktopTelegramClient(
      * Also adopts an own private channel with the drive title whose description never took, and
      * writes the marker back.
      */
-    override suspend fun listStorageChannels(knownChatIds: List<Long>): List<StorageChannel> {
+    override suspend fun listStorageChannels(
+        knownChatIds: List<Long>,
+        recountChatIds: Set<Long>?,
+    ): List<StorageChannel> {
         awaitAuthorized()
 
         val known = validateCandidates(knownChatIds.toSet())

@@ -13,9 +13,11 @@ import com.drdisagree.teledrive.core.telegram.TelegramConnectionState
 import com.drdisagree.teledrive.core.telegram.TelegramCredentials
 import com.drdisagree.teledrive.core.telegram.TelegramDownloadEvent
 import com.drdisagree.teledrive.core.telegram.TelegramMediaKind
+import com.drdisagree.teledrive.core.telegram.TelegramUploadEvent
 import com.drdisagree.teledrive.core.telegram.TelegramUser
 import com.drdisagree.teledrive.core.telegram.tdjson.CInteropTdJsonTransport
 import com.drdisagree.teledrive.core.telegram.tdjson.TdJsonTelegramClient
+import com.drdisagree.teledrive.core.telegram.tdjson.base64Encode
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -56,6 +58,16 @@ class IosAppFacade(
     // nonces. See Arc4RandomSource for why that matters to ChaCha20.
     private companion object {
         const val TAG: String = "IosAppFacade"
+
+        /**
+         * How long a drive's file count is trusted before it is measured again.
+         *
+         * Counting one channel is up to five requests, and the count only changes when the user
+         * uploads or deletes something. Ten minutes is short enough that a drive opened during a
+         * session shows a believable number and long enough that relaunching the app - which is
+         * what the shell does after every import - costs nothing.
+         */
+        const val COUNT_MAX_AGE_SECONDS: Long = 600L
     }
 
     private val secureRandom: SecureRandomSource = Arc4RandomSource
@@ -107,13 +119,22 @@ class IosAppFacade(
         // The client appends "tdlib-db" and "tdlib-files" itself, so it wants the app root.
         filesDirectory = directories.root.toString(),
         clientVersion = clientVersion,
-        // The engine streams downloads itself; this hook exists for callers that resolve a path
-        // they already own, and the shell has none.
-        readFile = { null },
+        // The engine streams downloads itself, but it asks this hook for the bytes of a file whose
+        // path TDLib reports. Answering null here made every preview empty: fetchThumbnail resolved
+        // the right file id, downloaded it, then read nothing back and returned null.
+        readFile = { path -> readBytes(path) },
         wipeDatabaseDirectory = { directory -> DatabaseWiper.wipe(directory) },
     )
 
     // ---- observable state -----------------------------------------------------------------
+
+    /**
+     * Everything the shell can show without waiting for Telegram.
+     *
+     * Read synchronously on the main thread by the shell at launch: opening the list from disk is
+     * what removes the blank pause, and the network answer only has to correct it afterwards.
+     */
+    private val cache = IosDriveCache(directories)
 
     // StateFlow does not bridge usefully to Swift: it exports as an opaque object with no
     // subscription SwiftUI can drive a redraw from. The shell registers an observer instead and
@@ -123,12 +144,23 @@ class IosAppFacade(
     private val _connection = MutableStateFlow<ConnectionSnapshot>(ConnectionSnapshot.WAITING_FOR_NETWORK)
     private val _drives = MutableStateFlow<List<DriveSnapshot>>(emptyList())
     private val _downloads = MutableStateFlow<Map<String, DownloadSnapshot>>(emptyMap())
+    private val _uploads = MutableStateFlow<Map<String, UploadSnapshot>>(emptyMap())
+
+    /**
+     * Each drive's current file list, keyed by chat id.
+     *
+     * Held here rather than only in the shell so an upload can insert its new file into a list the
+     * shell is already showing. The alternative was a full refetch after every send, which is a
+     * server-side search per upload and still leaves the row missing for however long it takes.
+     */
+    private val _files = MutableStateFlow<Map<Long, List<FileSnapshot>>>(emptyMap())
 
     /** Latest values, so a late observer does not start from a blank screen. */
     fun currentAuth(): AuthSnapshot = _auth.value
     fun currentConnection(): ConnectionSnapshot = _connection.value
     fun currentDrives(): List<DriveSnapshot> = _drives.value
     fun currentDownloads(): List<DownloadSnapshot> = _downloads.value.values.toList()
+    fun currentUploads(): List<UploadSnapshot> = _uploads.value.values.toList()
 
     private var observer: IosAppObserver? = null
 
@@ -144,6 +176,7 @@ class IosAppFacade(
         dispatch { it.onConnectionChanged(_connection.value) }
         dispatch { it.onDrivesChanged(_drives.value) }
         dispatch { it.onDownloadsChanged(_downloads.value.values.toList()) }
+        dispatch { it.onUploadsChanged(_uploads.value.values.toList()) }
     }
 
     private fun dispatch(block: (IosAppObserver) -> Unit) {
@@ -167,9 +200,36 @@ class IosAppFacade(
         dispatch { it.onDrivesChanged(list) }
     }
 
+    /**
+     * The list to publish after a scan scoped to [scope].
+     *
+     * With an empty scope the scan covered the whole account, so its answer is the list. Otherwise
+     * only the drives it mentions are replaced - in place, keeping their position - and everything
+     * else already on screen survives. Without this, recounting one drive after an upload replaced
+     * the whole drive list with that single row.
+     *
+     * A drive in the scope that the scan did not return is left alone rather than dropped: the
+     * search that produced the answer can miss a channel Telegram has not indexed yet, and losing a
+     * drive row because its own recount came back empty would be worse than a stale badge.
+     */
+    private fun mergeScoped(fresh: List<DriveSnapshot>, scope: List<Long>): List<DriveSnapshot> {
+        if (scope.isEmpty()) return fresh
+        val byId = fresh.associateBy { it.chatId }
+        val merged = _drives.value.map { existing -> byId[existing.chatId] ?: existing }
+        val known = merged.mapTo(HashSet()) { it.chatId }
+        // A drive the list did not have yet (created on another device, discovered by this scan)
+        // is appended rather than ignored.
+        return merged + fresh.filterNot { it.chatId in known }
+    }
+
     private fun publishDownloads() {
         val list = _downloads.value.values.toList()
         dispatch { it.onDownloadsChanged(list) }
+    }
+
+    private fun publishUploads() {
+        val list = _uploads.value.values.toList()
+        dispatch { it.onUploadsChanged(list) }
     }
 
     init {
@@ -332,12 +392,29 @@ class IosAppFacade(
     // ---- drives ---------------------------------------------------------------------------
 
     /**
+     * The drives cached by an earlier launch, with no network involved.
+     *
+     * Called by the shell on the very first frame. Before this existed the list screen was empty
+     * until a full account scan finished - search plus every chat-list page plus, per drive, up to
+     * five count requests - which on a real account is several seconds of nothing.
+     */
+    fun cachedDrives(): List<DriveSnapshot> = runCatching {
+        cache.loadDrives().map { it.toSnapshot() }
+    }.getOrElse {
+        SafeLog.w(TAG, "could not read cached drives", it)
+        emptyList()
+    }
+
+    /**
      * Refreshes drives from a persisted chat-id list. TDLib keeps no notion of "my storage
      * chats", so the shell owns that list and hands it back here.
      */
     fun refreshDrives(chatIds: List<Long>, onResult: (String?) -> Unit) {
         scope.launch {
-            val result = runCatching { client.listStorageChannels(chatIds) }
+            // `client` is the concrete client, and an override cannot carry a default value, so
+            // the parameter is spelled out. `null` means "recount everything", which is what this
+            // uncached entry point is for.
+            val result = runCatching { client.listStorageChannels(chatIds, recountChatIds = null) }
             result.getOrNull()?.let { list -> publishDrives(list.map { it.toSnapshot() }) }
             val message = result.exceptionOrNull()?.message
             deliver { onResult(message) }
@@ -346,10 +423,77 @@ class IosAppFacade(
 
     fun refreshDrives(onResult: (String?) -> Unit) {
         scope.launch {
-            val result = runCatching { client.listStorageChannels() }
+            val result = runCatching { client.listStorageChannels(emptyList(), recountChatIds = null) }
             result.getOrNull()?.let { list -> publishDrives(list.map { it.toSnapshot() }) }
             val message = result.exceptionOrNull()?.message
             deliver { onResult(message) }
+        }
+    }
+
+    /**
+     * Refreshes the drive list using the cached counts as the starting point.
+     *
+     * The difference from [refreshDrives] is what happens to the counts. Listing a channel is one
+     * search; measuring how many files it holds is up to five more requests per channel, and doing
+     * all of them on every launch is the whole reason the list used to stay blank. Here the cached
+     * counts are published first, and the scan only recount sits entries older than
+     * [COUNT_MAX_AGE_SECONDS]. Drives whose counts are still fresh keep their badge and cost
+     * nothing.
+     *
+     * The result is published in two steps: cache first (so the list appears immediately), then the
+     * corrected list once the scan finishes. A failure to scan leaves the cached list on screen
+     * rather than replacing it with an error.
+     *
+     * [chatIds] is a **scope**, not the whole set: an upload or a delete passes exactly one id to
+     * refresh that drive's badge. Publishing only the listed drives would then shrink the list on
+     * screen to that one row, so a partial scope is merged into what is already published and the
+     * existing order is kept. An empty scope means "the whole account" and replaces as before.
+     */
+    fun refreshDrivesCached(chatIds: List<Long>, forceRecount: Boolean, onResult: (String?) -> Unit) {
+        val cached = cachedDrives()
+        if (cached.isNotEmpty()) publishDrives(cached)
+
+        scope.launch {
+            val now = currentTimeSeconds()
+            val cachedById = cache.loadDrives().associateBy { it.chatId }
+            // Ids worth a real recount: unknown to the cache, or old enough that the number may
+            // have moved. Everything else is trusted as-is.
+            val needRecount = chatIds.filter { id ->
+                val stored = cachedById[id]
+                forceRecount || stored == null ||
+                    cache.isCountStale(stored, now, COUNT_MAX_AGE_SECONDS)
+            }.toSet()
+
+            val result = runCatching {
+                client.listStorageChannels(chatIds, recountChatIds = needRecount)
+            }
+            val failure = result.exceptionOrNull()
+            if (failure != null) {
+                // Keep showing the cache; the badge may be stale but the drive is still there.
+                SafeLog.w(TAG, "drive refresh failed; keeping the cached list", failure)
+                deliver { onResult(failure.message ?: failure::class.simpleName) }
+                return@launch
+            }
+            val listed = result.getOrThrow()
+            // A drive the client skipped counting arrives with -1. That is not a drive with no
+            // files: it means "keep the number you already had", so substitute the cached count
+            // rather than letting the badge drop to zero and back up on the next launch.
+            val snapshots = listed.map { channel ->
+                val count = if (channel.documentCount >= 0) {
+                    channel.documentCount
+                } else {
+                    cachedById[channel.chatId]?.documentCount ?: 0
+                }
+                channel.toSnapshot().copy(documentCount = count)
+            }
+            publishDrives(mergeScoped(snapshots, chatIds))
+            runCatching {
+                cache.mergeDrives(
+                    drives = snapshots.map { it.toCached(now) },
+                    counted = needRecount,
+                )
+            }.onFailure { SafeLog.w(TAG, "could not write the drive cache", it) }
+            deliver { onResult(null) }
         }
     }
 
@@ -372,6 +516,11 @@ class IosAppFacade(
             val result = runCatching { client.deleteStorageChannel(chatId) }
             if (result.isSuccess) {
                 publishDrives(_drives.value.filterNot { it.chatId == chatId })
+                // Both caches are dropped together. The drive row alone would leave its file page
+                // on disk, and a later drive that happened to reuse this chat id would open onto
+                // the dead one's listing.
+                cache.dropDrive(chatId)
+                _files.value = _files.value - chatId
             }
             val message = result.exceptionOrNull()?.message
             deliver { onResult(message) }
@@ -381,7 +530,17 @@ class IosAppFacade(
     // ---- files ----------------------------------------------------------------------------
 
     /**
-     * @param onResult receives the page, the cursor for the next page (0 when done) and an error.
+     * Opens a drive: the cached first page first, then whatever Telegram says has changed.
+     *
+     * The order is the whole point. Reading the cache first is what removes the pause where the
+     * list was blank while a search ran; the server answer then only has to add what is new. When
+     * the first page's newest message id matches the cached one, nothing changed, so the cached
+     * page is confirmed as current and the file is left alone - which is what makes the second and
+     * later launches cost no server work at all.
+     *
+     * With [fromMessageId] at 0 this is the first page, so the cache applies. A deeper page is a
+     * scroll, and is passed straight through: paging is not cached, because a scroll through a
+     * large drive would write the same file hundreds of times to save one search.
      */
     fun listFiles(
         chatId: Long,
@@ -389,10 +548,68 @@ class IosAppFacade(
         limit: Int,
         onResult: (FilePageSnapshot?, String?) -> Unit
     ) {
+        val isFirstPage = fromMessageId == 0L
+        if (isFirstPage) {
+            val cached = cache.loadPage(chatId)
+            val fallback = _files.value[chatId].orEmpty()
+            val initial = cached?.let { page -> page.files.map { it.toSnapshot(chatId) } }
+                ?: fallback.takeIf { it.isNotEmpty() }
+            if (initial != null) {
+                publishFiles(chatId, initial)
+                // Cursor 0, always. Reporting the cached oldest id here would make the list ask
+                // for page 2 the moment it appears, so opening a drive would cost two searches
+                // for one screenful - and on a busy account that is a FLOOD_WAIT away from an
+                // empty list. The network answer below supplies the real cursor within a second.
+                onResult(FilePageSnapshot(initial, 0L), null)
+            }
+        }
         scope.launch {
             val result = runCatching { client.fetchDocuments(chatId, fromMessageId, limit) }
             val page = result.getOrNull()?.let {
                 FilePageSnapshot(it.documents.map { document -> document.toSnapshot() }, it.nextFromMessageId)
+            }
+            if (page != null) {
+                if (isFirstPage) {
+                    val cached = cache.loadPage(chatId)
+                    val newest = page.files.maxOfOrNull { it.messageId } ?: 0L
+                    if (cached != null && cached.newestMessageId == newest && newest > 0L) {
+                        // Same head as the cache: nothing is new, so keep the cached page (which
+                        // may hold more rows than this response) and just refresh its age.
+                        cache.touchPage(chatId, cached)
+                        val keptFiles = cached.files.map { it.toSnapshot(chatId) }
+                        publishFiles(chatId, keptFiles)
+                        // Cursor 0 for the same reason as the cache-hit path: the rows are already
+                        // on screen, so there is nothing for the list to page into. Scrolling past
+                        // the end asks again and gets the real cursor from the else branch.
+                        val kept = FilePageSnapshot(keptFiles, 0L)
+                        deliver { onResult(kept, null) }
+                        return@launch
+                    }
+                    cache.storePage(
+                        chatId,
+                        IosDriveCache.CachedPage(
+                            chatId = chatId,
+                            newestMessageId = newest,
+                            oldestMessageId = page.files.minOfOrNull { it.messageId } ?: 0L,
+                            complete = page.nextFromMessageId == 0L,
+                            cachedAtSeconds = currentTimeSeconds(),
+                            files = page.files.map { it.toCached() },
+                        ),
+                    )
+                    // Merged, not replaced. The cache-hit path above returns a cursor, so the
+                    // list asks for page 2 immediately; if that answer arrives first, a plain
+                    // assignment here would throw those older rows away and the list would visibly
+                    // shrink. Rows below the first page's oldest id are kept, anything newer or
+                    // overlapping comes from the server answer.
+                    val pageOldest = page.files.minOfOrNull { it.messageId } ?: 0L
+                    val older = _files.value[chatId].orEmpty()
+                        .filter { it.messageId < pageOldest && page.files.none { f -> f.messageId == it.messageId } }
+                    publishFiles(chatId, page.files + older)
+                } else {
+                    val merged = _files.value[chatId].orEmpty() + page.files
+                        .filterNot { fresh -> _files.value[chatId].orEmpty().any { it.messageId == fresh.messageId } }
+                    publishFiles(chatId, merged)
+                }
             }
             val message = result.exceptionOrNull()?.message
             deliver { onResult(page, message) }
@@ -443,8 +660,7 @@ class IosAppFacade(
     }
 
     /**
-     * Uploads one local file into a drive chat. Progress is not bridged: the shell refreshes the
-     * list once this completes, which matches how the upstream app behaves after a send.
+     * Uploads one local file into a drive chat, reporting progress as it goes.
      *
      * [mimeType] decides how Telegram stores the file. Sending everything as a document is what
      * made pictures and videos appear not to have uploaded at all: they landed as attachments, so
@@ -453,8 +669,17 @@ class IosAppFacade(
      *
      * [width], [height] and [durationSeconds] are measured by the shell, because only it can decode
      * the asset. Zero means unknown, which Telegram accepts and fills in server-side.
+     *
+     * [localId] is the shell's own identifier for this row, so a progress update can be matched to
+     * the list item that started it even while the list is scrolling. Progress is pushed through
+     * [UploadSnapshot] rather than a callback so a transfer survives the sheet being dismissed.
+     *
+     * On success the new file is inserted at the top of the visible list and the cache, which is
+     * what makes it appear without a relaunch: the alternative was asking the user to reopen the
+     * app, and that was the complaint this replaces.
      */
     fun uploadFile(
+        localId: String,
         localPath: String,
         fileName: String,
         mimeType: String,
@@ -463,23 +688,240 @@ class IosAppFacade(
         durationSeconds: Int,
         chatId: Long,
         onResult: (String?) -> Unit,
-    ) = unitCall(onResult) {
-        client.uploadMedia(
-            chatId = chatId,
-            localPath = localPath,
-            fileName = fileName,
-            mimeType = mimeType,
-            caption = "",
-            kind = TelegramMediaKind.fromMimeType(mimeType),
-            width = width,
-            height = height,
-            durationSeconds = durationSeconds,
-        ).collect { }
+    ) {
+        val totalBytes = runCatching { fileSizeOf(localPath) }.getOrDefault(0L)
+        updateUpload(localId) {
+            UploadSnapshot(
+                localId = localId,
+                chatId = chatId,
+                fileName = fileName,
+                localPath = localPath,
+                transferredBytes = 0,
+                totalBytes = totalBytes,
+                state = UploadState.QUEUED,
+                message = "",
+                messageId = 0,
+                remoteFileId = "",
+                width = width,
+                height = height,
+                durationSeconds = durationSeconds,
+            )
+        }
+        scope.launch {
+            val failure = runCatching {
+                client.uploadMedia(
+                    chatId = chatId,
+                    localPath = localPath,
+                    fileName = fileName,
+                    mimeType = mimeType,
+                    caption = "",
+                    kind = TelegramMediaKind.fromMimeType(mimeType),
+                    width = width,
+                    height = height,
+                    durationSeconds = durationSeconds,
+                ).collect { event ->
+                    when (event) {
+                        is TelegramUploadEvent.Started -> updateUpload(localId) {
+                            it.copy(state = UploadState.UPLOADING)
+                        }
+                        is TelegramUploadEvent.Progress -> updateUpload(localId) {
+                            it.copy(
+                                state = UploadState.UPLOADING,
+                                transferredBytes = event.transferredBytes,
+                                totalBytes = if (event.totalBytes > 0) event.totalBytes else it.totalBytes,
+                            )
+                        }
+                        is TelegramUploadEvent.Completed -> {
+                            val document = event.document
+                            insertUploaded(chatId, document)
+                            // The row is retired here rather than kept as a "completed" entry: the
+                            // file is now a real row in the list, so a second row for the same
+                            // upload would be a duplicate on screen and would accumulate for as
+                            // long as the app runs. The shell knows the transfer it started, so it
+                            // does not need this record to decide whether to scroll.
+                            _uploads.value = _uploads.value - localId
+                            publishUploads()
+                        }
+                    }
+                }
+            }.exceptionOrNull()
+            if (failure != null) {
+                updateUpload(localId) {
+                    it.copy(
+                        state = UploadState.FAILED,
+                        message = failure.message ?: failure::class.simpleName.orEmpty(),
+                    )
+                }
+            }
+            val message = failure?.let { it.message ?: it::class.simpleName }
+            deliver { onResult(message) }
+        }
     }
 
     /** Kept for callers that have no MIME type at hand; never a photo or a video. */
     fun uploadFile(localPath: String, fileName: String, chatId: Long, onResult: (String?) -> Unit) =
-        uploadFile(localPath, fileName, "", 0, 0, 0, chatId, onResult)
+        uploadFile(
+            localId = "legacy-" + localPath + "-" + currentTimeSeconds(),
+            localPath = localPath,
+            fileName = fileName,
+            mimeType = "",
+            width = 0,
+            height = 0,
+            durationSeconds = 0,
+            chatId = chatId,
+            onResult = onResult,
+        )
+
+    /**
+     * Clears a finished or failed upload row.
+     *
+     * Called by the shell after the user has acknowledged a failure or once a successful row has
+     * been folded into the list. The transfer itself is never interrupted here: cancelling TDLib's
+     * send half-way leaves a partially uploaded file behind on the server, so this only drops the
+     * bookkeeping.
+     */
+    fun dismissUpload(localId: String) {
+        if (_uploads.value.containsKey(localId)) {
+            _uploads.value = _uploads.value - localId
+            publishUploads()
+        }
+    }
+
+    /**
+     * Telegram's own thumbnail for one file, base64-encoded.
+     *
+     * Backed by TDLib's generated preview, so it works for a file that was uploaded from another
+     * platform and has never been downloaded here. Returns a JPEG/WebP payload, which the shell
+     * turns into a `UIImage`; there is no path to hand back because the preview lands in TDLib's
+     * own cache directory and Swift never resolves those.
+     *
+     * Base64 text rather than a `ByteArray` for the same reason as [RootKeyMaterial]: a
+     * `KotlinByteArray` has no stable Swift spelling, while a `String` crosses the bridge as an
+     * `NSString` and decodes with `Data(base64Encoded:)`.
+     */
+    fun loadThumbnail(chatId: Long, messageId: Long, onResult: (String?, String?) -> Unit) {
+        scope.launch {
+            val result = runCatching { client.fetchThumbnail(chatId, messageId) }
+            val encoded = result.getOrNull()?.takeIf { it.isNotEmpty() }?.base64Encode()
+            val message = result.exceptionOrNull()?.let { it.message ?: it::class.simpleName }
+            deliver { onResult(encoded, message) }
+        }
+    }
+
+    /**
+     * Deletes files from a drive.
+     *
+     * `revoke` is true inside the client, so the message disappears for every member rather than
+     * only for this device, and the cached page is dropped so the row does not come back on the
+     * next launch. The shell asks for confirmation before calling this; the engine does not, since
+     * a second dialog here would be one the user already answered.
+     */
+    fun deleteFiles(chatId: Long, messageIds: List<Long>, onResult: (String?) -> Unit) {
+        if (messageIds.isEmpty()) {
+            deliver { onResult(null) }
+            return
+        }
+        scope.launch {
+            val result = runCatching { client.deleteMessages(chatId, messageIds) }
+            if (result.isSuccess) {
+                val removed = messageIds.toSet()
+                val remaining = _files.value[chatId]
+                    ?.filterNot { it.messageId in removed }
+                    ?: emptyList()
+                publishFiles(chatId, remaining)
+                runCatching { cache.forgetFiles(chatId, removed) }
+                    .onFailure { SafeLog.w(TAG, "could not drop deleted files from the cache", it) }
+            }
+            val message = result.exceptionOrNull()?.let { it.message ?: it::class.simpleName }
+            deliver { onResult(message) }
+        }
+    }
+
+    /** Re-sends a file whose upload failed, reusing the bytes the shell already staged. */
+    fun retryUpload(localId: String, onResult: (String?) -> Unit) {
+        val pending = _uploads.value[localId] ?: return deliver { onResult("no such upload") }
+        updateUpload(localId) { it.copy(state = UploadState.QUEUED, message = "") }
+        uploadFile(
+            localId = localId,
+            localPath = pending.localPath,
+            fileName = pending.fileName,
+            mimeType = mimeTypeOf(pending.fileName),
+            // Carried over from the first attempt: a retried photo with zero dimensions is stored
+            // without a preview, which is the bug this row exists to recover from.
+            width = pending.width,
+            height = pending.height,
+            durationSeconds = pending.durationSeconds,
+            chatId = pending.chatId,
+            onResult = onResult,
+        )
+    }
+
+    private fun insertUploaded(chatId: Long, document: RemoteDocument) {
+        val snapshot = document.toSnapshot()
+        val existing = _files.value[chatId].orEmpty()
+        // Newest first, and a duplicate message id (a re-send that reused the same file) replaces
+        // its old row instead of appearing twice.
+        val merged = (listOf(snapshot) + existing.filterNot { it.messageId == snapshot.messageId })
+        publishFiles(chatId, merged)
+        runCatching {
+            val page = cache.loadPage(chatId)
+            val files = buildList {
+                document.toCached().let { add(it) }
+                page?.files?.filterNot { it.messageId == document.messageId }?.let { addAll(it) }
+            }
+            cache.storePage(
+                chatId,
+                IosDriveCache.CachedPage(
+                    chatId = chatId,
+                    newestMessageId = maxOf(page?.newestMessageId ?: 0L, snapshot.messageId),
+                    oldestMessageId = page?.oldestMessageId ?: snapshot.messageId,
+                    complete = page?.complete ?: false,
+                    cachedAtSeconds = currentTimeSeconds(),
+                    files = files,
+                ),
+            )
+        }.onFailure { SafeLog.w(TAG, "could not cache the uploaded file", it) }
+    }
+
+    private fun publishFiles(chatId: Long, files: List<FileSnapshot>) {
+        _files.value = _files.value + (chatId to files)
+        dispatch { it.onFilesChanged(chatId, files) }
+    }
+
+    private fun updateUpload(localId: String, transform: (UploadSnapshot) -> UploadSnapshot) {
+        val current = _uploads.value[localId]
+        val next = if (current == null) {
+            transform(
+                UploadSnapshot(
+                    localId = localId,
+                    chatId = 0,
+                    fileName = "",
+                    localPath = "",
+                    transferredBytes = 0,
+                    totalBytes = 0,
+                    state = UploadState.QUEUED,
+                    message = "",
+                    messageId = 0,
+                    remoteFileId = "",
+                ),
+            )
+        } else {
+            transform(current)
+        }
+        _uploads.value = _uploads.value + (localId to next)
+        publishUploads()
+    }
+
+    private fun fileSizeOf(path: String): Long = fileSize(path)
+
+    private fun mimeTypeOf(fileName: String): String = when {
+        fileName.endsWith(".jpg", true) || fileName.endsWith(".jpeg", true) -> "image/jpeg"
+        fileName.endsWith(".png", true) -> "image/png"
+        fileName.endsWith(".heic", true) -> "image/heic"
+        fileName.endsWith(".mov", true) -> "video/quicktime"
+        fileName.endsWith(".mp4", true) -> "video/mp4"
+        else -> ""
+    }
 
     fun cancelDownload(remoteFileId: String) {
         activeDownloads.remove(remoteFileId)?.cancel()
@@ -601,6 +1043,52 @@ enum class ConnectionSnapshot { WAITING_FOR_NETWORK, CONNECTING, UPDATING, READY
 
 enum class DownloadState { QUEUED, DOWNLOADING, COMPLETED, FAILED, CANCELLED }
 
+enum class UploadState { QUEUED, UPLOADING, COMPLETED, FAILED, CANCELLED }
+
+/**
+ * One upload the shell can draw a progress bar for.
+ *
+ * [localId] is handed in by the caller rather than derived from the file, because the same file
+ * may legitimately be sent twice and both transfers have to be distinguishable in the list.
+ * [localPath] is echoed back so a failed row can be retried without asking the user to pick the
+ * asset again.
+ */
+data class UploadSnapshot(
+    val localId: String,
+    val chatId: Long,
+    val fileName: String,
+    val localPath: String,
+    val transferredBytes: Long,
+    val totalBytes: Long,
+    val state: UploadState,
+    val message: String,
+    /** Set only once the send completed: the message Telegram stored the file in. */
+    val messageId: Long,
+    val remoteFileId: String,
+    /**
+     * Pixel size and length, measured by the shell when the file was first staged.
+     *
+     * Kept so a retry sends the same photo/video metadata instead of zeroes. A retried photo with
+     * no dimensions is stored as an unknown-size attachment, which loses its preview - the exact
+     * symptom the user reported for normal uploads.
+     */
+    val width: Int = 0,
+    val height: Int = 0,
+    val durationSeconds: Int = 0
+) {
+    val isUploading: Boolean get() = state == UploadState.UPLOADING
+    val isCompleted: Boolean get() = state == UploadState.COMPLETED
+    val isFailed: Boolean get() = state == UploadState.FAILED
+
+    /** 0.0 until TDLib reports a total size; otherwise the completed fraction in 0.0..1.0. */
+    val fraction: Double
+        get() = if (totalBytes <= 0L) {
+            0.0
+        } else {
+            (transferredBytes.toDouble() / totalBytes.toDouble()).coerceAtMost(1.0)
+        }
+}
+
 data class UserSnapshot(
     val id: Long,
     val firstName: String,
@@ -616,7 +1104,6 @@ data class DriveSnapshot(
     val documentCount: Int,
     val photoPath: String
 )
-
 data class FileSnapshot(
     val chatId: Long,
     val messageId: Long,
@@ -626,7 +1113,17 @@ data class FileSnapshot(
     val sizeBytes: Long,
     val caption: String,
     val dateSeconds: Int
-)
+) {
+    /**
+     * Whether asking Telegram for a preview is worth a round trip.
+     *
+     * Derived rather than stored: the payload only ever exists for photos and videos, so a
+     * document would spend a request to be told there is nothing. The shell reads this instead of
+     * repeating the MIME check.
+     */
+    val wantsThumbnail: Boolean
+        get() = mimeType.lowercase().let { it.startsWith("image/") || it.startsWith("video/") }
+}
 
 data class FilePageSnapshot(
     val files: List<FileSnapshot>,
@@ -714,6 +1211,43 @@ private fun RemoteDocument.toSnapshot() = FileSnapshot(
     sizeBytes = sizeBytes,
     caption = caption,
     dateSeconds = dateSeconds
+)
+
+private fun IosDriveCache.CachedFile.toSnapshot(chatId: Long) = FileSnapshot(
+    chatId = chatId,
+    messageId = messageId,
+    remoteFileId = remoteFileId,
+    fileName = fileName,
+    mimeType = mimeType,
+    sizeBytes = sizeBytes,
+    caption = caption,
+    dateSeconds = dateSeconds
+)
+
+private fun RemoteDocument.toCached() = IosDriveCache.CachedFile(
+    messageId = messageId,
+    remoteFileId = remoteFileId,
+    fileName = fileName,
+    mimeType = mimeType,
+    sizeBytes = sizeBytes,
+    caption = caption,
+    dateSeconds = dateSeconds,
+    mediaKind = mediaKind.name,
+)
+
+private fun DriveSnapshot.toCached(countedAtSeconds: Long) = IosDriveCache.CachedDrive(
+    chatId = chatId,
+    title = title,
+    documentCount = documentCount,
+    photoPath = photoPath,
+    countedAtSeconds = countedAtSeconds,
+)
+
+private fun IosDriveCache.CachedDrive.toSnapshot() = DriveSnapshot(
+    chatId = chatId,
+    title = title,
+    documentCount = documentCount,
+    photoPath = photoPath,
 )
 
 

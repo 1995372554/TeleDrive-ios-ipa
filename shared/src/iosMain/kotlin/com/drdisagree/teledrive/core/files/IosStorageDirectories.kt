@@ -33,12 +33,22 @@ class IosStorageDirectories(
     val debugLogs: String = join(root, "logs")
     val datastore: String = join(root, "datastore")
 
+    /**
+     * Where the shell's own listings are cached.
+     *
+     * Under `datastore` rather than `caches` on purpose: the system empties `caches` whenever it
+     * wants room, and a drive list that silently disappears after the app has been in the
+     * background for a day is exactly the blank-screen complaint this cache exists to fix.
+     */
+    val driveCache: String = join(datastore, "cache")
+
     /** Downloads land in Documents so they are reachable from the Files app. */
     val downloads: String = join(documents, "TeleDrive")
 
     /** Every directory the app expects to exist, in creation order. */
     fun all(): List<String> = listOf(
-        root, databases, tdlibDatabase, tdlibFiles, thumbnails, debugLogs, datastore, downloads
+        root, databases, tdlibDatabase, tdlibFiles, thumbnails, debugLogs, datastore, driveCache,
+        downloads
     )
 
     private fun join(base: String, child: String): String =

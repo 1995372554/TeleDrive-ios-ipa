@@ -66,3 +66,35 @@ internal fun writeBytes(path: String, bytes: ByteArray) {
     remove(path)
     if (rename(temporary, path) != 0) error("cannot move $temporary into place")
 }
+
+/**
+ * Deletes [path], tolerating one that is already gone.
+ *
+ * The cache drops a file for a drive the account no longer has, and the caller has no way to
+ * distinguish "never written" from "removed a moment ago". Returning normally for a missing file
+ * keeps that call site free of a check that would race the filesystem anyway.
+ */
+@OptIn(ExperimentalForeignApi::class)
+internal fun removeFile(path: String) {
+    remove(path)
+}
+
+/**
+ * Bytes in [path], or 0 when it is missing or unreadable.
+ *
+ * Separate from [readBytes] because that one refuses anything over a megabyte: reading a photo
+ * into memory to learn its length would report 0 for every real image, and the upload progress bar
+ * would then have no denominator to fill against. Seeking to the end costs one `stat`-sized
+ * operation and never touches the file's contents.
+ */
+@OptIn(ExperimentalForeignApi::class)
+internal fun fileSize(path: String): Long {
+    val stream = fopen(path, "rb") ?: return 0L
+    try {
+        if (fseek(stream, 0L, SEEK_END) != 0) return 0L
+        val size = ftell(stream)
+        return if (size > 0L) size else 0L
+    } finally {
+        fclose(stream)
+    }
+}

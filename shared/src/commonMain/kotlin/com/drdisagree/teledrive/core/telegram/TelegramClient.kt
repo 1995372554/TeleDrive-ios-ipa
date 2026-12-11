@@ -14,8 +14,19 @@ interface TelegramClient {
     /** Safe to call repeatedly. */
     suspend fun start(credentials: TelegramCredentials)
 
-    /** Scanning every chat is skipped once a name search finds all of [knownChatIds]. */
-    suspend fun listStorageChannels(knownChatIds: List<Long> = emptyList()): List<StorageChannel>
+    /**
+     * Lists the drives this account holds.
+     *
+     * @param knownChatIds ids the caller persisted earlier. These get the expensive marker check,
+     * because a drive renamed on another platform leaves no other evidence.
+     * @param recountChatIds subset of the result whose [StorageChannel.documentCount] must be
+     * measured. Counting costs up to five requests per channel, so a caller that already has a
+     * cached number should leave its id out and keep the cached badge.
+     */
+    suspend fun listStorageChannels(
+        knownChatIds: List<Long> = emptyList(),
+        recountChatIds: Set<Long>? = null,
+    ): List<StorageChannel>
 
     suspend fun createStorageChannel(label: String): StorageChannel
 
