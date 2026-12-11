@@ -565,10 +565,13 @@ class IosAppFacade(
         }
         scope.launch {
             val result = runCatching { client.fetchDocuments(chatId, fromMessageId, limit) }
-            val page = result.getOrNull()?.let {
+            // The raw documents are kept next to the snapshot: the cache stores the same rows in
+            // its own shape, and a snapshot has already dropped the fields that mapping needs.
+            val fetched = result.getOrNull()
+            val page = fetched?.let {
                 FilePageSnapshot(it.documents.map { document -> document.toSnapshot() }, it.nextFromMessageId)
             }
-            if (page != null) {
+            if (page != null && fetched != null) {
                 if (isFirstPage) {
                     val cached = cache.loadPage(chatId)
                     val newest = page.files.maxOfOrNull { it.messageId } ?: 0L
@@ -593,7 +596,7 @@ class IosAppFacade(
                             oldestMessageId = page.files.minOfOrNull { it.messageId } ?: 0L,
                             complete = page.nextFromMessageId == 0L,
                             cachedAtSeconds = currentTimeSeconds(),
-                            files = page.files.map { it.toCached() },
+                            files = fetched.documents.map { it.toCached() },
                         ),
                     )
                     // Merged, not replaced. The cache-hit path above returns a cursor, so the
