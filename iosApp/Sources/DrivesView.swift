@@ -8,6 +8,12 @@ struct DrivesView: View {
     @State private var creating = false
     @State private var name = ""
     @State private var showingSettings = false
+    /// The drive being renamed, held as an id so the alert can be dismissed without clearing it.
+    @State private var renameTarget: DriveSnapshot?
+    @State private var renameText = ""
+    /// Deleting a drive removes a channel, so it goes through a confirmation rather than the
+    /// swipe alone. A swipe is easy to start by accident while scrolling.
+    @State private var pendingDelete: DriveSnapshot?
 
     var body: some View {
         List {
@@ -27,14 +33,25 @@ struct DrivesView: View {
                                 .foregroundStyle(.secondary)
                         }
                     }
-                }
-                .onDelete { indexSet in
-                    for index in indexSet {
-                        let drive = model.drives[index]
-                        model.deleteDrive(drive.chatId) { message in
-                            if let message { model.lastError = message }
+                    .contextMenu {
+                        Button {
+                            renameTarget = drive
+                            renameText = drive.title
+                        } label: {
+                            Label("重命名", systemImage: "pencil")
+                        }
+                        Button(role: .destructive) {
+                            renameTarget = nil
+                            pendingDelete = drive
+                        } label: {
+                            Label("删除驱动器", systemImage: "trash")
                         }
                     }
+                }
+                .onDelete { indexSet in
+                    // Only the confirmation is raised here. The rows stay put until the user
+                    // agrees, so a swipe that was meant as a scroll cannot delete a channel.
+                    if let index = indexSet.first { pendingDelete = model.drives[index] }
                 }
             } footer: {
                 // Discovery now scans the account, so an empty list is a real answer, not a
@@ -82,7 +99,45 @@ struct DrivesView: View {
             }
             Button("取消", role: .cancel) {}
         }
+        .alert("重命名驱动器", isPresented: Binding(
+            get: { renameTarget != nil },
+            set: { if !$0 { renameTarget = nil } }
+        )) {
+            TextField("名称", text: $renameText)
+            Button("保存") {
+                guard let target = renameTarget else { return }
+                model.renameDrive(target.chatId, to: renameText) { message in
+                    if let message { model.lastError = message }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("重命名会改掉 Telegram 频道的标题，其他设备上也会同步。")
+        }
+        .confirmationDialog(
+            deleteTitle,
+            isPresented: Binding(
+                get: { pendingDelete != nil },
+                set: { if !$0 { pendingDelete = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("删除", role: .destructive) {
+                guard let target = pendingDelete else { return }
+                model.deleteDrive(target.chatId) { message in
+                    if let message { model.lastError = message }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("这会把整个 Telegram 频道删掉，里面的文件在其他设备上也会消失。")
+        }
         .task { model.refreshDrives() }
+    }
+
+    private var deleteTitle: String {
+        guard let drive = pendingDelete else { return "删除驱动器？" }
+        return "删除“\(drive.title)”？"
     }
 }
 

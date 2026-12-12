@@ -350,6 +350,14 @@ final class AppModel: ObservableObject {
         })
     }
 
+    /// Renames a drive. The facade republishes the list, so the row updates without a refresh.
+    func renameDrive(_ chatId: Int64, to label: String, done: @escaping (String?) -> Void) {
+        facade?.renameDrive(chatId: chatId, label: label, onResult: { [weak self] message in
+            if let message { self?.lastError = message }
+            done(message)
+        })
+    }
+
     func deleteDrive(_ chatId: Int64, done: @escaping (String?) -> Void) {
         facade?.deleteDrive(chatId: chatId, onResult: { [weak self] message in
             if message == nil {

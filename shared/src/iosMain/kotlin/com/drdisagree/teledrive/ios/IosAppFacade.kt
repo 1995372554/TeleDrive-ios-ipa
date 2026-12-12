@@ -597,8 +597,27 @@ class IosAppFacade(
         }
     }
 
-    fun renameDrive(chatId: Long, label: String, onResult: (String?) -> Unit) =
-        unitCall(onResult) { client.renameStorageChannel(chatId, label) }
+    /**
+     * Renames a drive's channel and reflects the new title in the published list.
+     *
+     * The republish is what the shell sees: `renameStorageChannel` succeeds on the server, but
+     * nothing else would tell an already-rendered list that its title changed, and the row would
+     * keep the old name until a full refresh - a rename that looks like it did nothing.
+     */
+    fun renameDrive(chatId: Long, label: String, onResult: (String?) -> Unit) {
+        val clean = label.trim()
+        if (clean.isEmpty()) {
+            deliver { onResult("Enter a name for the drive.") }
+            return
+        }
+        unitCall(onResult) {
+            // The client returns the title it actually set, which carries the drive prefix and may
+            // differ from what was typed; publishing the typed string would show a name that is
+            // not the channel's.
+            val applied = client.renameStorageChannel(chatId, clean)
+            publishDrives(_drives.value.map { if (it.chatId == chatId) it.copy(title = applied) else it })
+        }
+    }
 
     fun deleteDrive(chatId: Long, onResult: (String?) -> Unit) {
         scope.launch {
