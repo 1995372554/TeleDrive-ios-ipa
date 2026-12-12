@@ -2034,6 +2034,14 @@ data class GroupSnapshot(
     val displayName: String,
     /** Zero for a top-level group; used to indent nested paths in the list. */
     val depth: Int,
+    /**
+     * Files directly in this group, not in the groups beneath it.
+     *
+     * Deliberately not recursive: a parent that read as the total of its subtree would make every
+     * ancestor along a deep path show the same number. The list a selection draws *does* include
+     * the subtree, so a group can read 0 here and still have rows when tapped - the alternative was
+     * a branch that looked empty because its files had all been filed one level deeper.
+     */
     val directFileCount: Int,
     val pinned: Boolean = false
 )
