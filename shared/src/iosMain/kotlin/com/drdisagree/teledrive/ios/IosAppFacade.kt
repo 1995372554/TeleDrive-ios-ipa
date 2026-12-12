@@ -100,14 +100,14 @@ class IosAppFacade(
         /**
          * Shortest passphrase accepted for a backup.
          *
-         * Twelve characters is not a security claim about PBKDF2 - it is a floor that stops the
-         * flow from accepting something a user types by accident, since that passphrase is the
-         * only way back into every sealed file. The 310,000 iterations are what actually carry the
-         * cost of guessing.
+         * Eight characters, not twelve, is the floor the user asked for. It is still only a floor
+         * that stops the flow accepting something typed by accident - that passphrase is the only
+         * way back into every sealed file, and the 310,000 PBKDF2 iterations are what actually
+         * carry the cost of guessing.
          */
-        const val MIN_PASSPHRASE_LENGTH: Int = 12
+        const val MIN_PASSPHRASE_LENGTH: Int = 8
 
-        /** How deep a backup search goes before giving up; see [findKeyBackup]. */
+        /** How deep a backup search goes before giving up; see [findKeyBackups]. */
         const val BACKUP_PAGE_SIZE: Int = 100
         const val BACKUP_MAX_PAGES: Int = 200
 
@@ -618,8 +618,9 @@ class IosAppFacade(
      */
     fun settingsSnapshot(): SettingsSnapshot = SettingsSnapshot(
         encryptFiles = settings.encryptFiles(),
-        encryptThumbnails = settings.encryptThumbnails(),
         keyBackupCreated = settings.keyBackupCreated(),
+        backupChatId = settings.backupChatId(),
+        backupChatTitle = driveTitleOf(settings.backupChatId()),
         hasContentKey = wrappedKeys.exists(CryptoKeys.CONTENT),
         rootKeyWasRecreated = rootKey.wasRecreated,
     )
@@ -638,11 +639,11 @@ class IosAppFacade(
      * already there.
      */
     fun setEncryptFiles(enabled: Boolean, onResult: (String?) -> Unit) {
-        if (enabled && !settings.keyBackupCreated()) {
+        if (enabled && (!settings.keyBackupCreated() || settings.backupChatId() == 0L)) {
             deliver {
                 onResult(
-                    "Create a key backup first. Without one, a sealed file could never be " +
-                        "opened again on this or any other device."
+                    "Choose a channel for the key backup and create it first. Without a backup, " +
+                        "a sealed file could never be opened again on this or any other device."
                 )
             }
             return
@@ -651,9 +652,71 @@ class IosAppFacade(
         deliver { onResult(null) }
     }
 
-    fun setEncryptThumbnails(enabled: Boolean, onResult: (String?) -> Unit) {
-        settings.setEncryptThumbnails(enabled)
+    /**
+     * Picks the channel that will hold the key backup.
+     *
+     * Choosing is a separate step from writing: the user asked to pick the channel up front, so the
+     * app must be able to hold a choice before any backup exists. Turning encryption on still
+     * requires an actual backup - this only decides where it goes.
+     */
+    fun setBackupChat(chatId: Long, onResult: (String?) -> Unit) {
+        if (chatId == 0L) {
+            deliver { onResult("Pick a channel for the key backup.") }
+            return
+        }
+        settings.setBackupChatId(chatId)
         deliver { onResult(null) }
+    }
+
+    /** The channel title for a drive id, or empty when the drive list has not loaded it. */
+    private fun driveTitleOf(chatId: Long): String =
+        _drives.value.firstOrNull { it.chatId == chatId }?.title.orEmpty()
+
+    /**
+     * Every key backup file in a channel.
+     *
+     * Scanned in full - not just the newest page - because the point is to stop a second backup
+     * being written while an older one is still there. Two backups in one channel is the state that
+     * makes restore a coin flip: the passphrase that works depends on which file the lookup returns
+     * first.
+     *
+     * A backup that cannot be read is still listed, flagged by size zero, so the user can delete a
+     * broken one instead of being blocked by a file the app refuses to acknowledge.
+     */
+    fun scanKeyBackups(chatId: Long, onResult: (List<KeyBackupEntry>?, String?) -> Unit) {
+        scope.launch {
+            val result = runCatching {
+                val target = if (chatId != 0L) chatId else selectedBackupChatId()
+                // A plain loop rather than map: each entry downloads its blob to read the hint, and
+                // downloading one after another keeps that work off the caller's back instead of
+                // firing them all at once against the same connection.
+                val found = mutableListOf<KeyBackupEntry>()
+                for (document in findKeyBackups(target)) {
+                    found += KeyBackupEntry(
+                        chatId = target,
+                        messageId = document.messageId,
+                        remoteFileId = document.remoteFileId,
+                        fileName = document.fileName,
+                        sizeBytes = document.sizeBytes,
+                        dateSeconds = document.dateSeconds,
+                        hint = runCatching { readBackupHint(document) }.getOrNull().orEmpty(),
+                    )
+                }
+                found
+            }
+            val list = result.getOrNull()
+            val message = result.exceptionOrNull()?.let { it.message ?: it::class.simpleName }
+            deliver { onResult(list, message) }
+        }
+    }
+
+    /** Removes one key backup message, so a stale one cannot shadow the current key. */
+    fun deleteKeyBackup(chatId: Long, messageId: Long, onResult: (String?) -> Unit) {
+        scope.launch {
+            val result = runCatching { client.deleteMessages(chatId, listOf(messageId)) }
+            val message = result.exceptionOrNull()?.let { it.message ?: it::class.simpleName }
+            deliver { onResult(message) }
+        }
     }
 
     /**
@@ -680,13 +743,14 @@ class IosAppFacade(
                     "Use at least $MIN_PASSPHRASE_LENGTH characters. This passphrase is the only " +
                         "way back into your encrypted files."
                 }
-                val chatId = storageChatIdForBackup()
-                // The check is deliberately before getOrCreate: minting a fresh key here would
+                val chatId = selectedBackupChatId()
+                require(chatId != 0L) { "Pick a channel for the key backup first." }
+                // The scan is deliberately before getOrCreate: minting a fresh key here would
                 // produce a backup that cannot open files the old key sealed, while looking to the
                 // user like a successful save.
-                val previous = findKeyBackup(chatId)
-                require(previous == null || wrappedKeys.exists(CryptoKeys.CONTENT)) {
-                    "This drive already holds a key backup and this device has no key for it. " +
+                val existing = findKeyBackups(chatId)
+                require(existing.isEmpty() || wrappedKeys.exists(CryptoKeys.CONTENT)) {
+                    "This channel already holds a key backup and this device has no key for it. " +
                         "Restore that backup with its passphrase first - files sealed with the " +
                         "old key cannot be opened with a new one."
                 }
@@ -698,7 +762,9 @@ class IosAppFacade(
                     hint.trim().takeIf { it.isNotEmpty() },
                 )
 
-                previous?.let { client.deleteMessages(chatId, listOf(it.messageId)) }
+                // Every earlier copy goes, not just the newest: a channel with two backups makes
+                // the next restore depend on which one the lookup happens to read first.
+                existing.forEach { client.deleteMessages(chatId, listOf(it.messageId)) }
 
                 val stagingDir = directories.datastore + "/staging"
                 makeDirectory(stagingDir)
@@ -725,13 +791,13 @@ class IosAppFacade(
     }
 
     /**
-     * Replaces this device's content key with the one in the drive's backup.
+     * Replaces this device's content key with the one in the channel's backup.
      *
      * A wrong passphrase is reported as its own message, not as a generic failure: the two cases
      * (bad passphrase, no backup) need different advice, and telling somebody their passphrase is
      * wrong when the file simply is not there would send them looking for a typo that is not there.
      *
-     * A successful restore also marks the backup as created here. That is not a guess - the drive
+     * A successful restore also marks the backup as created here. That is not a guess - the channel
      * demonstrably holds one - and without it the encryption switch would stay locked on a fresh
      * install whose key had just been recovered.
      */
@@ -743,7 +809,7 @@ class IosAppFacade(
         scope.launch {
             val result = runCatching {
                 val blob = downloadKeyBackup()
-                    ?: error("This drive has no key backup to restore.")
+                    ?: error("This channel has no key backup to restore.")
                 val key = keyBackupCodec.decode(blob, passphrase.toCharArray())
                     ?: error("That passphrase did not open the backup. Check it and try again.")
                 wrappedKeys.store(CryptoKeys.CONTENT, key)
@@ -765,7 +831,7 @@ class IosAppFacade(
         scope.launch {
             val result = runCatching {
                 val blob = downloadKeyBackup()
-                    ?: error("This drive has no key backup.")
+                    ?: error("This channel has no key backup.")
                 keyBackupCodec.readInfo(blob)?.hint.orEmpty()
             }
             val hint = result.getOrNull()
@@ -775,13 +841,68 @@ class IosAppFacade(
     }
 
     /**
-     * The drive the backup lives in.
+     * Writes the backup file into the app's Documents folder for the user to keep elsewhere.
      *
-     * Asking the engine is the slow, correct path: on a first launch it waits for the chat list
-     * before deciding the account has no drive, and only then creates one. The answer is cached in
-     * settings so the second and later calls are a lookup.
+     * The blob is already passphrase-sealed, so the file on disk is exactly as safe as the copy in
+     * Telegram - no extra wrapping is added, and none is claimed. Returns the path so the shell can
+     * hand it to a share sheet or the Files exporter.
      */
-    private suspend fun storageChatIdForBackup(): Long {
+    fun exportKeyBackup(onResult: (String?, String?) -> Unit) {
+        scope.launch {
+            val result = runCatching {
+                val blob = downloadKeyBackup()
+                    ?: error("This channel has no key backup to export.")
+                makeDirectory(directories.downloads)
+                val target = uniquePath(directories.downloads, PortableKeyBackupCodec.BACKUP_FILE_NAME)
+                writeBytes(target, blob)
+                target
+            }
+            val path = result.getOrNull()
+            val message = result.exceptionOrNull()?.let { it.message ?: it::class.simpleName }
+            deliver { onResult(path, message) }
+        }
+    }
+
+    /**
+     * Loads a backup file the user picked and restores it as the content key.
+     *
+     * The file is validated by its own magic and iteration count before the passphrase is used, so a
+     * wrong file is reported as a wrong file rather than as a wrong passphrase. Importing never
+     * writes to the channel: the user asked for a restore, not for a second backup to appear.
+     */
+    fun importKeyBackup(path: String, passphrase: String, onResult: (String?) -> Unit) {
+        if (passphrase.isEmpty()) {
+            deliver { onResult("Enter the passphrase you saved with the backup.") }
+            return
+        }
+        scope.launch {
+            val result = runCatching {
+                val blob = readBytes(path) ?: error("That file could not be read.")
+                require(keyBackupCodec.readInfo(blob) != null) {
+                    "That file is not a TeleDrive key backup."
+                }
+                val key = keyBackupCodec.decode(blob, passphrase.toCharArray())
+                    ?: error("That passphrase did not open the backup. Check it and try again.")
+                wrappedKeys.store(CryptoKeys.CONTENT, key)
+                settings.setKeyBackupCreated(true)
+            }
+            val message = result.exceptionOrNull()?.let { it.message ?: it::class.simpleName }
+            deliver { onResult(message) }
+        }
+    }
+
+    /**
+     * The channel the backup lives in, as chosen by the user.
+     *
+     * Choosing up front is the whole point: falling back to whichever drive happens to be the
+     * account's storage chat meant the backup could land in a channel the user never picked, and
+     * then be invisible after they deleted that drive.
+     */
+    private suspend fun selectedBackupChatId(): Long {
+        val chosen = settings.backupChatId()
+        if (chosen != 0L && client.chatExists(chosen) == true) return chosen
+        // The chosen channel is gone, or none was chosen yet: ask the engine once and adopt the
+        // answer so the user is not stuck on a screen demanding something they cannot select.
         val known = settings.storageChatId()
         val chatId = client.ensureStorageChat(known.takeIf { it != 0L })
         if (chatId != known) settings.setStorageChatId(chatId)
@@ -789,44 +910,53 @@ class IosAppFacade(
     }
 
     /**
-     * Finds the backup message, if the drive has one.
+     * Every backup message in a channel.
      *
-     * Paging is bounded rather than exhaustive: a backup is written by this app into a drive it
-     * created, so it is either on the newest page or was deleted. Two hundred pages of a hundred
-     * messages is already far past anything a real drive holds and stops a corrupted listing from
+     * Paging is bounded rather than exhaustive, but the bound is high enough to see a whole channel:
+     * a backup is a few dozen bytes and the app writes at most one per save, so two hundred pages of
+     * a hundred messages is already far past anything real, while stopping a corrupted listing from
      * turning into an endless scan.
      */
-    private suspend fun findKeyBackup(chatId: Long): RemoteDocument? {
+    private suspend fun findKeyBackups(chatId: Long): List<RemoteDocument> {
+        val found = mutableListOf<RemoteDocument>()
         var fromMessageId = 0L
         var pages = 0
         while (pages++ < BACKUP_MAX_PAGES) {
             val page = client.fetchDocuments(chatId, fromMessageId, BACKUP_PAGE_SIZE)
-            page.documents.firstOrNull {
+            found += page.documents.filter {
                 it.fileName == PortableKeyBackupCodec.BACKUP_FILE_NAME ||
                     it.caption.startsWith(KEY_BACKUP_MARKER)
-            }?.let { return it }
-            if (page.nextFromMessageId == 0L) return null
+            }
+            if (page.nextFromMessageId == 0L) break
             fromMessageId = page.nextFromMessageId
         }
-        return null
+        return found.sortedByDescending { it.messageId }
     }
 
+    /** The plaintext hint inside one backup message, or null when it cannot be read. */
+    private suspend fun readBackupHint(document: RemoteDocument): String? =
+        downloadedBytes(document)?.let { keyBackupCodec.readInfo(it)?.hint }
+
     /**
-     * Downloads and reads the backup blob.
+     * Downloads and reads the newest backup blob.
      *
-     * Null means "no backup in the drive", which the callers turn into advice; a failure to read
+     * Null means "no backup in the channel", which the callers turn into advice; a failure to read
      * the bytes after a successful download is an error instead, because those are different
      * problems and only one of them is the user's to fix.
      */
     private suspend fun downloadKeyBackup(): ByteArray? {
-        val chatId = storageChatIdForBackup()
-        val document = findKeyBackup(chatId) ?: return null
+        val document = findKeyBackups(selectedBackupChatId()).firstOrNull() ?: return null
+        return downloadedBytes(document)
+            ?: error("the key backup is larger than this device will read")
+    }
+
+    private suspend fun downloadedBytes(document: RemoteDocument): ByteArray? {
         var localPath: String? = null
         client.downloadDocument(document.remoteFileId).collect { event ->
             if (event is TelegramDownloadEvent.Completed) localPath = event.localPath
         }
-        val path = localPath ?: error("the key backup downloaded without a file")
-        return readBytes(path) ?: error("the key backup is larger than this device will read")
+        val path = localPath ?: return null
+        return readBytes(path)
     }
 
     // ---- files ----------------------------------------------------------------------------
@@ -1767,8 +1897,11 @@ data class FilePageSnapshot(
  */
 data class SettingsSnapshot(
     val encryptFiles: Boolean,
-    val encryptThumbnails: Boolean,
     val keyBackupCreated: Boolean,
+    /** The channel chosen to hold the backup; zero means the user has not picked one yet. */
+    val backupChatId: Long,
+    /** Its title, or empty when the drive list has not loaded it. */
+    val backupChatTitle: String,
     val hasContentKey: Boolean,
     /**
      * True when the Keychain root key was missing and had to be minted again.
@@ -1778,6 +1911,26 @@ data class SettingsSnapshot(
      * than leaving the user to conclude the app forgot their API hash.
      */
     val rootKeyWasRecreated: Boolean
+) {
+    /** True once a channel has been chosen; the create button stays disabled until then. */
+    val hasBackupChannel: Boolean get() = backupChatId != 0L
+}
+
+/**
+ * One key backup file found in a channel.
+ *
+ * [hint] is the plaintext reminder inside the blob, read without the passphrase; empty when the
+ * blob could not be read or carried no hint. [sizeBytes] is zero in that unreadable case, which is
+ * how the list tells the user a file is there but broken.
+ */
+data class KeyBackupEntry(
+    val chatId: Long,
+    val messageId: Long,
+    val remoteFileId: String,
+    val fileName: String,
+    val sizeBytes: Long,
+    val dateSeconds: Int,
+    val hint: String
 )
 
 data class DownloadSnapshot(

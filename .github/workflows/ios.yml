@@ -178,18 +178,3 @@ jobs:
           name: TeleDrive-unsigned-ipa
           path: TeleDrive-unsigned.ipa
           if-no-files-found: error
-
-      # Every run replaces the same rolling release, so the stable download link on the
-      # repo's front page always points at the newest build instead of accumulating tags.
-      - name: Publish the ipa
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          # sed, not `grep -oP`: macOS ships BSD grep, which has no -P.
-          VERSION=$(sed -n 's/^appVersion = "\(.*\)"/\1/p' gradle/libs.versions.toml)
-          echo "version $VERSION from $(git rev-parse --short HEAD)"
-          gh release delete latest --yes --cleanup-tag 2>/dev/null || true
-          gh release create latest \
-            --title "TeleDrive $VERSION (iOS)" \
-            --notes "Unsigned build of \`${GITHUB_SHA:0:7}\`. Sideload it and sign with your own certificate; every file uploaded with encryption on is sealed with AES-256-GCM and can only be opened with this account's key backup." \
-            TeleDrive-unsigned.ipa#TeleDrive-unsigned.ipa

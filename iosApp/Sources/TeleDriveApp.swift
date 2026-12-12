@@ -543,8 +543,41 @@ final class AppModel: ObservableObject {
         })
     }
 
-    func setEncryptThumbnails(_ enabled: Bool, done: @escaping (String?) -> Void) {
-        facade?.setEncryptThumbnails(enabled: enabled, onResult: { [weak self] message in
+    /// Records which channel holds the key backup.
+    ///
+    /// Picking is separate from writing the backup on purpose: the choice has to be made before
+    /// encryption can even be offered, and a user who has not created a backup yet still needs a
+    /// way to say where it should go.
+    func setBackupChat(_ chatId: Int64, done: @escaping (String?) -> Void) {
+        facade?.setBackupChat(chatId: chatId, onResult: { [weak self] message in
+            self?.reloadSettings()
+            done(message)
+        })
+    }
+
+    /// Lists every key backup in the channel, newest first.
+    func scanKeyBackups(_ chatId: Int64, done: @escaping ([KeyBackupEntry]?, String?) -> Void) {
+        facade?.scanKeyBackups(chatId: chatId, onResult: { entries, message in
+            done(entries, message)
+        })
+    }
+
+    func deleteKeyBackup(chatId: Int64, messageId: Int64, done: @escaping (String?) -> Void) {
+        facade?.deleteKeyBackup(chatId: chatId, messageId: messageId, onResult: { message in
+            done(message)
+        })
+    }
+
+    /// Writes the backup file into Documents and returns its path for the share sheet.
+    func exportKeyBackup(done: @escaping (String?, String?) -> Void) {
+        facade?.exportKeyBackup(onResult: { path, message in
+            if let message { self.lastError = message }
+            done(path, message)
+        })
+    }
+
+    func importKeyBackup(path: String, passphrase: String, done: @escaping (String?) -> Void) {
+        facade?.importKeyBackup(path: path, passphrase: passphrase, onResult: { [weak self] message in
             if let message { self?.lastError = message }
             self?.reloadSettings()
             done(message)

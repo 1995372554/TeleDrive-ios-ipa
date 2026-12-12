@@ -1,4 +1,4 @@
-﻿package com.drdisagree.teledrive.ios
+package com.drdisagree.teledrive.ios
 
 import com.drdisagree.teledrive.core.common.SafeLog
 import com.drdisagree.teledrive.core.files.IosStorageDirectories
@@ -7,18 +7,19 @@ import kotlinx.serialization.json.Json
 import kotlin.concurrent.Volatile
 
 /**
- * The user's encryption preferences, mirroring the JVM `UserPreferences` fields that matter here.
+ * The user's encryption preferences.
  *
- * Only three values are needed, but they have to survive a relaunch or the setting is decorative:
- * [encryptFiles] decides whether the next upload is sealed, [encryptThumbnails] whether previews
- * are sealed too, and [keyBackupCreated] gates encryption on upload entirely.
+ * Only two switches matter now: [encryptFiles] decides whether the next upload is sealed, and
+ * [keyBackupCreated] gates that on a backup existing at all.
  *
- * That last one is the important one and it is not a UI nicety. The JVM build refuses to encrypt
- * until a passphrase backup of the content key exists, for the reason the whole feature would
- * otherwise be a trap: the content key lives wrapped under the device root key, so losing the
- * device - or reinstalling - loses the key, and every sealed file becomes permanently unreadable.
- * A backup is the only way back. Enforcing the same rule here keeps the two clients consistent,
- * and keeps a user from sealing a drive on a phone that is about to be replaced.
+ * That second one is not a UI nicety. The JVM build refuses to encrypt until a passphrase backup of
+ * the content key exists, because the feature would otherwise be a trap: the content key lives
+ * wrapped under the device root key, so losing the device - or reinstalling - loses the key, and
+ * every sealed file becomes permanently unreadable. A backup is the only way back.
+ *
+ * [backupChatId] is the channel the user picked to hold that backup. It is stored here rather than
+ * rediscovered so the same channel is used on every launch; zero means "not chosen yet", which is
+ * what the settings screen keys off to demand a choice before encryption can be turned on.
  *
  * Stored as plain JSON under `datastore`: these are preferences, not secrets. The key material they
  * describe is elsewhere and stays sealed.
@@ -30,14 +31,14 @@ internal class IosSettings(private val directories: IosStorageDirectories) {
         val version: Int = VERSION,
         /** Off by default, exactly like the JVM build; opt-in, never assumed. */
         val encryptFiles: Boolean = false,
-        val encryptThumbnails: Boolean = false,
         val keyBackupCreated: Boolean = false,
+        /** The channel chosen to hold the key backup; zero means "not chosen yet". */
+        val backupChatId: Long = 0L,
         /**
-         * The drive chat the key backup is kept in, learned the first time a backup is touched.
+         * The drive chat last seen as the account's storage chat.
          *
-         * Cached here rather than rediscovered on each launch: finding the storage chat means a
-         * server search plus, on a cold start, waiting for the chat list to sync. Zero means
-         * "not known yet" and lets the discovery path run once.
+         * No longer decides where the backup goes; kept because the folder index and the rest of the
+         * JVM-shaped paths still ask for it.
          */
         val storageChatId: Long = 0L,
     )
@@ -52,24 +53,26 @@ internal class IosSettings(private val directories: IosStorageDirectories) {
 
     fun encryptFiles(): Boolean = read().encryptFiles
 
-    fun encryptThumbnails(): Boolean = read().encryptThumbnails
-
     fun keyBackupCreated(): Boolean = read().keyBackupCreated
+
+    fun backupChatId(): Long = read().backupChatId
 
     /**
      * True only when a sealed upload is actually possible right now.
      *
-     * Both conditions are required and neither is inferred from the other: a backup can exist while
+     * All three conditions are required and none is inferred from another: a backup can exist while
      * the switch is off, and the switch can be on from an earlier session whose backup was later
-     * deleted. Reading them together is what the transfer path asks.
+     * deleted.
      */
-    fun shouldEncryptUploads(): Boolean = read().let { it.encryptFiles && it.keyBackupCreated }
+    fun shouldEncryptUploads(): Boolean = read().let {
+        it.encryptFiles && it.keyBackupCreated && it.backupChatId != 0L
+    }
 
     fun setEncryptFiles(enabled: Boolean) = write(read().copy(encryptFiles = enabled))
 
-    fun setEncryptThumbnails(enabled: Boolean) = write(read().copy(encryptThumbnails = enabled))
-
     fun setKeyBackupCreated(created: Boolean) = write(read().copy(keyBackupCreated = created))
+
+    fun setBackupChatId(chatId: Long) = write(read().copy(backupChatId = chatId))
 
     fun storageChatId(): Long = read().storageChatId
 
@@ -105,7 +108,8 @@ internal class IosSettings(private val directories: IosStorageDirectories) {
 
         /**
          * Bumped when the shape changes in a way a default cannot absorb. Deleting these costs the
-         * user their switches, so this only moves for a breaking change.
+         * user their switches, so this only moves for a breaking change. Dropping the thumbnail
+         * switch is absorbable: an old file simply carries a key nothing reads.
          */
         const val VERSION: Int = 1
     }

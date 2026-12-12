@@ -1,14 +1,19 @@
 import SwiftUI
 import Shared
+import UIKit
+import UniformTypeIdentifiers
 
 /// The encryption screen.
 ///
-/// Two things live here and they are almost the same thing: the switch that decides whether new
-/// uploads are sealed, and the passphrase backup that makes sealing safe to switch on. The backup
-/// is not an optional extra - the content key is wrapped under a per-device root key, so losing the
-/// phone loses the key, and every sealed file becomes permanently unreadable. That is why the
-/// switch is disabled until a backup exists, and why the sheet says so rather than letting the tap
-/// fail.
+/// Three things live here and they build on each other: which channel holds the key backup, the
+/// switch that decides whether new uploads are sealed, and the backup itself. The backup is not an
+/// optional extra - the content key is wrapped under a per-device root key, so losing the phone
+/// loses the key, and every sealed file becomes permanently unreadable. That is why the channel is
+/// chosen first and why the switch stays disabled until a backup exists in it.
+///
+/// The channel is a choice, not a discovery. An earlier build adopted whichever drive Telegram
+/// reported as the storage chat, which meant the backup could land somewhere the user never picked
+/// and then disappear when that drive was deleted.
 struct EncryptionSettingsView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
@@ -22,6 +27,15 @@ struct EncryptionSettingsView: View {
     @State private var message: String?
     @State private var showingRestore = false
     @State private var showingCreate = false
+    @State private var showingChannels = false
+    @State private var showingImporter = false
+    @State private var entries: [KeyBackupEntry] = []
+    @State private var scanning = false
+    @State private var exportedURL: URL?
+    @State private var showingShare = false
+    /// Set when the user picked a file, so the shared passphrase prompt restores from it instead of
+    /// from the channel. Cleared once used.
+    @State private var pendingImportPath: String?
 
     private var settings: SettingsSnapshot? { model.settings }
 
@@ -29,8 +43,10 @@ struct EncryptionSettingsView: View {
         NavigationStack {
             Form {
                 if let settings {
+                    channelSection(settings)
                     switches(settings)
                     keyState(settings)
+                    filesSection(settings)
                     backupSection(settings)
                 } else {
                     Section { ProgressView() }
@@ -50,12 +66,38 @@ struct EncryptionSettingsView: View {
             }
             .task {
                 model.reloadSettings()
-                model.loadKeyBackupHint { hint, error in
-                    if let error { message = error } else { knownHint = hint ?? "" }
+                rescan()
+            }
+            .sheet(isPresented: $showingChannels) {
+                ChannelPickerView(selected: settings?.backupChatId ?? 0) { chatId in
+                    busy = true
+                    model.setBackupChat(chatId) { error in
+                        busy = false
+                        message = error
+                        if error == nil { rescan() }
+                    }
+                }
+            }
+            .sheet(isPresented: $showingShare) {
+                if let exportedURL {
+                    ShareView(url: exportedURL)
+                }
+            }
+            .fileImporter(
+                isPresented: $showingImporter,
+                allowedContentTypes: [.data],
+                allowsMultipleSelection: false
+            ) { result in
+                switch result {
+                case .success(let urls):
+                    guard let url = urls.first else { return }
+                    importBackup(from: url)
+                case .failure(let error):
+                    message = error.localizedDescription
                 }
             }
             .alert("创建密钥备份", isPresented: $showingCreate) {
-                SecureField("口令（至少 12 位）", text: $passphrase)
+                SecureField("口令（至少 8 位）", text: $passphrase)
                 SecureField("再次输入口令", text: $confirmPassphrase)
                 TextField("提示（可选，明文保存）", text: $hint)
                 Button("创建") { createBackup() }
@@ -74,6 +116,37 @@ struct EncryptionSettingsView: View {
             }
         }
     }
+
+    // MARK: - Channel
+
+    @ViewBuilder
+    private func channelSection(_ settings: SettingsSnapshot) -> some View {
+        Section {
+            Button {
+                showingChannels = true
+            } label: {
+                HStack {
+                    Text("备份频道")
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Text(settings.hasBackupChannel
+                         ? (settings.backupChatTitle.isEmpty
+                            ? "已选择（\(settings.backupChatId)）"
+                            : settings.backupChatTitle)
+                         : "未选择")
+                        .foregroundStyle(settings.hasBackupChannel ? Color.secondary : Color.orange)
+                    Image(systemName: "chevron.right")
+                        .font(.footnote)
+                        .foregroundStyle(.tertiary)
+                }
+            }
+            .disabled(busy)
+        } footer: {
+            Text("密钥备份会保存在这个频道里。选在被删除的驱动器上会让备份一起消失，所以换驱动器前请先确认备份还在。")
+        }
+    }
+
+    // MARK: - Switches
 
     @ViewBuilder
     private func switches(_ settings: SettingsSnapshot) -> some View {
@@ -98,34 +171,19 @@ struct EncryptionSettingsView: View {
             // Disabled rather than hidden: a switch that vanishes leaves the user wondering
             // whether the feature exists at all, while a disabled one with the reason below it
             // points straight at the fix.
-            .disabled(busy || !settings.keyBackupCreated)
-
-            Toggle(isOn: Binding(
-                get: { settings.encryptThumbnails },
-                set: { value in
-                    busy = true
-                    model.setEncryptThumbnails(value) { error in
-                        busy = false
-                        message = error
-                    }
-                }
-            )) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("同时加密缩略图")
-                    Text("关闭时缩略图仍以明文发送，照片内容可能从预览推断出来。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .disabled(busy || !settings.encryptFiles)
+            .disabled(busy || !settings.keyBackupCreated || !settings.hasBackupChannel)
         } footer: {
-            if !settings.keyBackupCreated {
+            if !settings.hasBackupChannel {
+                Text("先选择保存备份的频道。")
+            } else if !settings.keyBackupCreated {
                 Text("开启加密前需要先创建密钥备份：内容密钥只保存在本机，换机或重装后将无法解密已加密的文件。")
             } else if !settings.hasContentKey {
                 Text("本机还没有内容密钥。请用备份口令恢复后才能打开已加密的文件。")
             }
         }
     }
+
+    // MARK: - Key state
 
     @ViewBuilder
     private func keyState(_ settings: SettingsSnapshot) -> some View {
@@ -145,6 +203,82 @@ struct EncryptionSettingsView: View {
         }
     }
 
+    // MARK: - Backup files found in the channel
+
+    @ViewBuilder
+    private func filesSection(_ settings: SettingsSnapshot) -> some View {
+        Section {
+            if scanning {
+                HStack {
+                    ProgressView()
+                    Text("正在扫描频道…").foregroundStyle(.secondary)
+                }
+            } else if entries.isEmpty {
+                Text(settings.hasBackupChannel ? "频道里没有找到密钥文件。" : "选择频道后可以扫描。")
+                    .foregroundStyle(.secondary)
+                    .font(.footnote)
+            } else {
+                ForEach(entries, id: \.messageId) { entry in
+                    backupRow(entry)
+                        // Swipe rather than an edit-mode delete: these rows live in a Form, where
+                        // onDelete's index-based removal would fight the rescan that has to follow
+                        // the network call anyway.
+                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                            Button(role: .destructive) {
+                                busy = true
+                                model.deleteKeyBackup(chatId: entry.chatId,
+                                                      messageId: entry.messageId) { error in
+                                    busy = false
+                                    message = error
+                                    if error == nil { rescan() }
+                                }
+                            } label: {
+                                Label("删除", systemImage: "trash")
+                            }
+                            .disabled(busy)
+                        }
+                }
+            }
+            Button {
+                rescan()
+            } label: {
+                Label("重新扫描", systemImage: "arrow.clockwise")
+            }
+            .disabled(busy || scanning || !settings.hasBackupChannel)
+        } header: {
+            Text("频道里的密钥文件")
+        } footer: {
+            Text("上传备份前会先扫描这里，已有的文件不会被静默覆盖。多于一个时请只保留最新的那个——两个备份会让恢复取决于是哪一个先被读到。")
+        }
+    }
+
+    @ViewBuilder
+    private func backupRow(_ entry: KeyBackupEntry) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            HStack {
+                Image(systemName: "key.horizontal")
+                    .foregroundStyle(.secondary)
+                Text(entry.fileName)
+                    .font(.callout)
+                Spacer()
+                Text(byteText(entry.sizeBytes))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Text(Date(timeIntervalSince1970: TimeInterval(entry.dateSeconds)),
+                 format: .dateTime.year().month().day().hour().minute())
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+            if !entry.hint.isEmpty {
+                Text("提示：" + entry.hint)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    // MARK: - Actions
+
     @ViewBuilder
     private func backupSection(_ settings: SettingsSnapshot) -> some View {
         Section {
@@ -155,18 +289,62 @@ struct EncryptionSettingsView: View {
                 Label(settings.keyBackupCreated ? "重新创建备份" : "创建密钥备份",
                       systemImage: "key.horizontal")
             }
-            .disabled(busy)
+            .disabled(busy || !settings.hasBackupChannel)
 
             Button {
                 restorePassphrase = ""
                 showingRestore = true
             } label: {
-                Label("从备份恢复密钥", systemImage: "arrow.down.circle")
+                Label("从频道备份恢复密钥", systemImage: "arrow.down.circle")
             }
-            .disabled(busy || !settings.keyBackupCreated)
+            .disabled(busy || entries.isEmpty)
+
+            Button {
+                busy = true
+                model.exportKeyBackup { path, error in
+                    busy = false
+                    message = error
+                    if let path {
+                        exportedURL = URL(fileURLWithPath: path)
+                        showingShare = true
+                    }
+                }
+            } label: {
+                Label("导出密钥文件", systemImage: "square.and.arrow.up")
+            }
+            .disabled(busy || entries.isEmpty)
+
+            Button {
+                showingImporter = true
+            } label: {
+                Label("导入密钥文件", systemImage: "square.and.arrow.down")
+            }
+            .disabled(busy)
         } footer: {
-            Text("备份是一个用口令加密的小文件，保存在你的驱动器里。它只能恢复密钥，不能恢复文件本身——文件在 Telegram 上始终是加密的容器。")
+            Text("备份是一个用口令加密的小文件。它只能恢复密钥，不能恢复文件本身——文件在 Telegram 上始终是加密的容器。导出的文件与频道里的完全相同，都可以用同一个口令打开。")
         }
+    }
+
+    private func rescan() {
+        guard let settings, settings.hasBackupChannel else {
+            entries = []
+            return
+        }
+        scanning = true
+        model.scanKeyBackups(settings.backupChatId) { found, error in
+            scanning = false
+            if let error { message = error }
+            entries = found ?? []
+            // The channel's contents decide what the switch can claim, so the snapshot is
+            // refreshed from the scan rather than from the last write.
+            knownHint = entries.first?.hint ?? ""
+        }
+    }
+
+    private func byteText(_ bytes: Int64) -> String {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        return formatter.string(fromByteCount: bytes)
     }
 
     private func clearCreateFields() {
@@ -177,8 +355,8 @@ struct EncryptionSettingsView: View {
 
     private func createBackup() {
         message = nil
-        guard passphrase.count >= 12 else {
-            message = "口令至少 12 位。"
+        guard passphrase.count >= 8 else {
+            message = "口令至少 8 位。"
             return
         }
         guard passphrase == confirmPassphrase else {
@@ -194,7 +372,7 @@ struct EncryptionSettingsView: View {
             message = error
             if error == nil {
                 knownHint = hintCopy
-                model.loadKeyBackupHint { value, _ in knownHint = value ?? "" }
+                rescan()
             }
         }
     }
@@ -208,9 +386,101 @@ struct EncryptionSettingsView: View {
         busy = true
         let passphraseCopy = restorePassphrase
         restorePassphrase = ""
-        model.restoreKeyBackup(passphrase: passphraseCopy) { error in
-            busy = false
-            message = error
+        // One prompt serves both sources: a picked file is restored from that file, everything else
+        // from the channel. Telling the user which one just happened matters, because a file restore
+        // does not touch the channel and will not fix a missing backup there.
+        if let imported = pendingImportPath {
+            pendingImportPath = nil
+            model.importKeyBackup(path: imported, passphrase: passphraseCopy) { error in
+                busy = false
+                message = error
+            }
+        } else {
+            model.restoreKeyBackup(passphrase: passphraseCopy) { error in
+                busy = false
+                message = error
+            }
         }
+    }
+
+    /// Reads the blob outside the sandbox first, because the picker hands back a security-scoped
+    /// URL that stops being readable once this call returns.
+    private func importBackup(from url: URL) {
+        message = nil
+        guard url.startAccessingSecurityScopedResource() else {
+            message = "无法读取所选文件。"
+            return
+        }
+        defer { url.stopAccessingSecurityScopedResource() }
+        let destination = FileManager.default.temporaryDirectory
+            .appendingPathComponent("imported-keybackup.bin")
+        try? FileManager.default.removeItem(at: destination)
+        do {
+            try FileManager.default.copyItem(at: url, to: destination)
+        } catch {
+            message = error.localizedDescription
+            return
+        }
+        restorePassphrase = ""
+        pendingImportPath = destination.path
+        showingRestore = true
+    }
+
+    // MARK: - Channel picker
+
+    private struct ChannelPickerView: View {
+        @EnvironmentObject private var model: AppModel
+        @Environment(\.dismiss) private var dismiss
+        let selected: Int64
+        let onPick: (Int64) -> Void
+
+        var body: some View {
+            NavigationStack {
+                List {
+                    if model.drives.isEmpty {
+                        Text("还没有驱动器。请先在主界面创建一个，它会同时作为备份频道。")
+                            .foregroundStyle(.secondary)
+                    }
+                    ForEach(model.drives, id: \.chatId) { drive in
+                        Button {
+                            onPick(drive.chatId)
+                            dismiss()
+                        } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(drive.title)
+                                        .foregroundStyle(.primary)
+                                    Text("\(drive.documentCount) 个文件")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if drive.chatId == selected {
+                                    Image(systemName: "checkmark")
+                                        .foregroundStyle(.tint)
+                                }
+                            }
+                        }
+                    }
+                }
+                .navigationTitle("选择备份频道")
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .navigationBarLeading) {
+                        Button("取消") { dismiss() }
+                    }
+                }
+            }
+        }
+    }
+
+    private struct ShareView: UIViewControllerRepresentable {
+        let url: URL
+
+        func makeUIViewController(context: Context) -> UIActivityViewController {
+            UIActivityViewController(activityItems: [url], applicationActivities: nil)
+        }
+
+        func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
     }
 }
