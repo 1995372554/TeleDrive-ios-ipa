@@ -35,3 +35,7 @@ secrets*
 
 # Local build outputs: the downloaded ipa and its artifact zip.
 dist/
+
+# Local IPA verification downloads and extraction
+/build-verify/
+/dist/
