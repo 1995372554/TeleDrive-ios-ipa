@@ -65,6 +65,32 @@ jobs:
           # "Parameters aren't specified". Hashing the script makes that impossible.
           key: tdlib-${{ hashFiles('scripts/build-tdlib-ios.sh') }}-${{ runner.os }}
 
+      - name: Test the portable crypto against the JVM implementation
+        # The Apple target cannot use javax.crypto, so AES-GCM, SHA-256, PBKDF2 and the container
+        # format are hand-written in commonMain. A file sealed on the phone has to open on the
+        # desktop and a key backup has to restore on the other platform, and a mismatch would not
+        # fail loudly - it would show up as "wrong passphrase" on a correct one, or as a file that
+        # simply never opens again. These tests compare bytes in both directions.
+        #
+        # Runs before the TDLib build on purpose: this takes about two minutes, while a failure
+        # further down would only surface after half an hour of C++ compilation.
+        run: |
+          set -o pipefail
+          STATUS=0
+          # :shared:desktopTest, not :desktop:test: the tests live in the shared module's
+          # jvmCommonTest set, so this runs exactly them and skips the desktop module's VLC
+          # native download and packaging wiring.
+          bash ./gradlew :shared:desktopTest --tests '*PortableCryptoParityTest*' \
+            --stacktrace --console=plain 2>&1 | tee crypto-test.log || STATUS=$?
+          if [ "$STATUS" != "0" ]; then
+            # Same reason as the framework build: the raw log needs admin rights, annotations
+            # do not. A parity failure has to name the test that broke.
+            grep -E '^e: |FAILED|AssertionError|expected|Caused by:|^PortableCryptoParityTest' crypto-test.log \
+              | head -n 40 | while IFS= read -r line; do echo "::error::$line"; done
+            exit "$STATUS"
+          fi
+        shell: bash
+
       - name: Build TDLib for iOS device
         if: steps.tdlib-cache.outputs.cache-hit != 'true'
         run: |
