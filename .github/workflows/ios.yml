@@ -159,7 +159,8 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          VERSION=$(grep -oP '^appVersion = "\K[^"]+' gradle/libs.versions.toml)
+          # sed, not `grep -oP`: macOS ships BSD grep, which has no -P.
+          VERSION=$(sed -n 's/^appVersion = "\(.*\)"/\1/p' gradle/libs.versions.toml)
           echo "version $VERSION from $(git rev-parse --short HEAD)"
           gh release delete latest --yes --cleanup-tag 2>/dev/null || true
           gh release create latest \
