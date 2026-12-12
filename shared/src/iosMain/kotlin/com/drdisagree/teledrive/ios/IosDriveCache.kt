@@ -41,6 +41,14 @@ internal class IosDriveCache(private val directories: IosStorageDirectories) {
         val caption: String,
         val dateSeconds: Int,
         val mediaKind: String,
+        /**
+         * Whether this file's payload is an encrypted container.
+         *
+         * Defaulted so a page written by a build that had no field here still decodes: a missing
+         * optional is "not encrypted", and the alternative - dropping the whole cached page -
+         * would cost a search on the very launch that upgraded.
+         */
+        val encrypted: Boolean = false,
     )
 
     /**

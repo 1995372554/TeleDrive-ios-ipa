@@ -1,6 +1,10 @@
 package com.drdisagree.teledrive.ios
 
 import com.drdisagree.teledrive.core.common.SafeLog
+import com.drdisagree.teledrive.core.crypto.CryptoKeys
+import com.drdisagree.teledrive.core.crypto.EncryptedStream
+import com.drdisagree.teledrive.core.crypto.PortableKeyBackupCodec
+import com.drdisagree.teledrive.core.crypto.PortablePassphraseKdf
 import com.drdisagree.teledrive.core.crypto.RootKeyCredentialCipher
 import com.drdisagree.teledrive.core.crypto.RootKeyTdlibDatabaseKeyProvider
 import com.drdisagree.teledrive.core.files.DatabaseWiper
@@ -18,6 +22,9 @@ import com.drdisagree.teledrive.core.telegram.TelegramUser
 import com.drdisagree.teledrive.core.telegram.tdjson.CInteropTdJsonTransport
 import com.drdisagree.teledrive.core.telegram.tdjson.TdJsonTelegramClient
 import com.drdisagree.teledrive.core.telegram.tdjson.base64Encode
+import com.drdisagree.teledrive.data.remote.telegram.PortableManifestCodec
+import com.drdisagree.teledrive.data.remote.telegram.RemoteFileManifest
+import com.drdisagree.teledrive.data.remote.telegram.RemoteFolderState
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
@@ -68,6 +75,44 @@ class IosAppFacade(
          * what the shell does after every import - costs nothing.
          */
         const val COUNT_MAX_AGE_SECONDS: Long = 600L
+
+        /** Lower-case hex digits, used to spell a random file id the way the JVM entities do. */
+        const val HEX: String = "0123456789abcdef"
+
+        /**
+         * Suffix on the Telegram-side name of a sealed file.
+         *
+         * Matches the JVM transfer path's `"${entity.id}.tde"`. The same name is also why
+         * [snapshotOf] strips it: a sealed row whose caption was lost should still read as `photo.jpg`
+         * rather than `a1b2c3.tde`.
+         */
+        const val SEALED_SUFFIX: String = ".tde"
+
+        /**
+         * Stamped into the caption of the key backup message.
+         *
+         * The same marker the JVM build writes, and the reason it is matched by prefix: the backup
+         * is found by caption as well as by name, so a backup whose file name was mangled by
+         * another client is still recognised rather than uploaded a second time.
+         */
+        const val KEY_BACKUP_MARKER: String = "#teledrive-keybackup"
+
+        /**
+         * Shortest passphrase accepted for a backup.
+         *
+         * Twelve characters is not a security claim about PBKDF2 - it is a floor that stops the
+         * flow from accepting something a user types by accident, since that passphrase is the
+         * only way back into every sealed file. The 310,000 iterations are what actually carry the
+         * cost of guessing.
+         */
+        const val MIN_PASSPHRASE_LENGTH: Int = 12
+
+        /** How deep a backup search goes before giving up; see [findKeyBackup]. */
+        const val BACKUP_PAGE_SIZE: Int = 100
+        const val BACKUP_MAX_PAGES: Int = 200
+
+        /** Stamped into the caption of the folder index message; same value as the JVM build. */
+        const val FOLDER_INDEX_MARKER: String = "#teledrive-folders"
     }
 
     private val secureRandom: SecureRandomSource = Arc4RandomSource
@@ -103,6 +148,41 @@ class IosAppFacade(
      */
     val credentialCipher: RootKeyCredentialCipher =
         RootKeyCredentialCipher(rootKey.bytes) { size -> secureRandom.nextBytes(size) }
+
+    // ---- encryption -------------------------------------------------------------------------
+    //
+    // The pieces below mirror the JVM wiring one for one, with the platform-specific halves
+    // swapped out. What they must produce is not "equivalent-looking" output but byte-identical
+    // output: a caption or container written here has to open on Android and the desktop build,
+    // so every parameter is taken from the shared classes rather than restated.
+
+    /**
+     * Per-purpose keys, wrapped under the root key and stored one file each.
+     *
+     * Shared by the caption codec and the file crypto: a caption sealed under the content key can
+     * only be read back with the same key, so both have to resolve it through this one repository.
+     */
+    private val wrappedKeys: IosWrappedKeyRepository = IosWrappedKeyRepository(directories, credentialCipher)
+
+    /** The container format itself; stateless, and the single source of every constant. */
+    private val encryptedStream: EncryptedStream = EncryptedStream()
+
+    /** Captions: `td1:` plain JSON, or `tde1:` sealed JSON. Same two prefixes as the JVM codec. */
+    private val manifestCodec: PortableManifestCodec =
+        PortableManifestCodec(encryptedStream, wrappedKeys) { size -> secureRandom.nextBytes(size) }
+
+    /** Streaming seal/open for payloads far too large for a `ByteArray`. */
+    private val fileCrypto: IosFileCrypto = IosFileCrypto(encryptedStream)
+
+    /** PBKDF2 over the pure-Kotlin SHA-256, for the passphrase backup. */
+    private val passphraseKdf: PortablePassphraseKdf =
+        PortablePassphraseKdf { size -> secureRandom.nextBytes(size) }
+
+    private val keyBackupCodec: PortableKeyBackupCodec =
+        PortableKeyBackupCodec(passphraseKdf, encryptedStream) { size -> secureRandom.nextBytes(size) }
+
+    /** The user's three switches, including whether encryption is even permitted to run. */
+    private val settings: IosSettings = IosSettings(directories)
 
     /**
      * Non-null only when the stored key was missing or the wrong length and had to be minted
@@ -527,6 +607,228 @@ class IosAppFacade(
         }
     }
 
+    // ---- settings and the key backup ------------------------------------------------------
+
+    /**
+     * The encryption screen's current state.
+     *
+     * [keyBackupCreated] is reported separately from the switch on purpose: the shell has to be
+     * able to show "encryption is off" and "there is no backup yet" as two different things, and
+     * the second one is the reason the first cannot be turned on.
+     */
+    fun settingsSnapshot(): SettingsSnapshot = SettingsSnapshot(
+        encryptFiles = settings.encryptFiles(),
+        encryptThumbnails = settings.encryptThumbnails(),
+        keyBackupCreated = settings.keyBackupCreated(),
+        hasContentKey = wrappedKeys.exists(CryptoKeys.CONTENT),
+        rootKeyWasRecreated = rootKey.wasRecreated,
+    )
+
+    /**
+     * Turns sealing of new uploads on or off.
+     *
+     * Refuses to enable without a backup, with a message rather than a silent no-op: the whole
+     * feature is a trap otherwise, because the content key is wrapped under a per-device root key,
+     * so a lost or replaced phone would leave every sealed file permanently unreadable. The JVM
+     * build enforces the same rule; matching it here keeps a drive sealed on one client readable on
+     * the other.
+     *
+     * Disabling is always allowed. Existing files stay sealed - this switch only decides what the
+     * next upload does - so a user who turns it off does not silently lose access to what is
+     * already there.
+     */
+    fun setEncryptFiles(enabled: Boolean, onResult: (String?) -> Unit) {
+        if (enabled && !settings.keyBackupCreated()) {
+            deliver {
+                onResult(
+                    "Create a key backup first. Without one, a sealed file could never be " +
+                        "opened again on this or any other device."
+                )
+            }
+            return
+        }
+        settings.setEncryptFiles(enabled)
+        deliver { onResult(null) }
+    }
+
+    fun setEncryptThumbnails(enabled: Boolean, onResult: (String?) -> Unit) {
+        settings.setEncryptThumbnails(enabled)
+        deliver { onResult(null) }
+    }
+
+    /**
+     * Writes a passphrase-protected copy of the content key into the drive.
+     *
+     * The sequence follows the JVM implementation exactly, because the file it writes has to be
+     * restorable by the Android and desktop builds: existing backup first, refuse if this device
+     * has no key to put in it, then remove the old message, then upload the new blob with its
+     * marker caption. Leaving two backups behind would mean the next restore could pick the older
+     * key and report a wrong passphrase.
+     *
+     * The blob is built in memory - it is a few dozen bytes - but written through a staging file
+     * because the upload path takes a path. It is removed in `finally`; the drive copy is the one
+     * that matters.
+     */
+    fun createKeyBackup(passphrase: String, hint: String, onResult: (String?) -> Unit) {
+        if (passphrase.isEmpty()) {
+            deliver { onResult("The passphrase cannot be empty.") }
+            return
+        }
+        scope.launch {
+            val result = runCatching {
+                require(passphrase.length >= MIN_PASSPHRASE_LENGTH) {
+                    "Use at least $MIN_PASSPHRASE_LENGTH characters. This passphrase is the only " +
+                        "way back into your encrypted files."
+                }
+                val chatId = storageChatIdForBackup()
+                // The check is deliberately before getOrCreate: minting a fresh key here would
+                // produce a backup that cannot open files the old key sealed, while looking to the
+                // user like a successful save.
+                val previous = findKeyBackup(chatId)
+                require(previous == null || wrappedKeys.exists(CryptoKeys.CONTENT)) {
+                    "This drive already holds a key backup and this device has no key for it. " +
+                        "Restore that backup with its passphrase first - files sealed with the " +
+                        "old key cannot be opened with a new one."
+                }
+
+                val contentKey = wrappedKeys.getOrCreate(CryptoKeys.CONTENT)
+                val blob = keyBackupCodec.encode(
+                    contentKey,
+                    passphrase.toCharArray(),
+                    hint.trim().takeIf { it.isNotEmpty() },
+                )
+
+                previous?.let { client.deleteMessages(chatId, listOf(it.messageId)) }
+
+                val stagingDir = directories.datastore + "/staging"
+                makeDirectory(stagingDir)
+                val staging = "$stagingDir/" + PortableKeyBackupCodec.BACKUP_FILE_NAME
+                try {
+                    writeBytes(staging, blob)
+                    client.uploadDocument(
+                        chatId = chatId,
+                        localPath = staging,
+                        fileName = PortableKeyBackupCodec.BACKUP_FILE_NAME,
+                        mimeType = "application/octet-stream",
+                        caption = KEY_BACKUP_MARKER,
+                    ).collect { event ->
+                        if (event is TelegramUploadEvent.Completed) Unit
+                    }
+                } finally {
+                    removeFile(staging)
+                }
+                settings.setKeyBackupCreated(true)
+            }
+            val message = result.exceptionOrNull()?.let { it.message ?: it::class.simpleName }
+            deliver { onResult(message) }
+        }
+    }
+
+    /**
+     * Replaces this device's content key with the one in the drive's backup.
+     *
+     * A wrong passphrase is reported as its own message, not as a generic failure: the two cases
+     * (bad passphrase, no backup) need different advice, and telling somebody their passphrase is
+     * wrong when the file simply is not there would send them looking for a typo that is not there.
+     *
+     * A successful restore also marks the backup as created here. That is not a guess - the drive
+     * demonstrably holds one - and without it the encryption switch would stay locked on a fresh
+     * install whose key had just been recovered.
+     */
+    fun restoreKeyBackup(passphrase: String, onResult: (String?) -> Unit) {
+        if (passphrase.isEmpty()) {
+            deliver { onResult("Enter the passphrase you saved with the backup.") }
+            return
+        }
+        scope.launch {
+            val result = runCatching {
+                val blob = downloadKeyBackup()
+                    ?: error("This drive has no key backup to restore.")
+                val key = keyBackupCodec.decode(blob, passphrase.toCharArray())
+                    ?: error("That passphrase did not open the backup. Check it and try again.")
+                wrappedKeys.store(CryptoKeys.CONTENT, key)
+                settings.setKeyBackupCreated(true)
+            }
+            val message = result.exceptionOrNull()?.let { it.message ?: it::class.simpleName }
+            deliver { onResult(message) }
+        }
+    }
+
+    /**
+     * The passphrase reminder stored in the backup, or empty when there is none.
+     *
+     * Read without the passphrase: the hint is plaintext by design, so the restore screen can show
+     * it before asking for anything. That also means it must never contain the passphrase itself,
+     * which is why the create screen warns about it.
+     */
+    fun loadKeyBackupHint(onResult: (String?, String?) -> Unit) {
+        scope.launch {
+            val result = runCatching {
+                val blob = downloadKeyBackup()
+                    ?: error("This drive has no key backup.")
+                keyBackupCodec.readInfo(blob)?.hint.orEmpty()
+            }
+            val hint = result.getOrNull()
+            val message = result.exceptionOrNull()?.let { it.message ?: it::class.simpleName }
+            deliver { onResult(hint, message) }
+        }
+    }
+
+    /**
+     * The drive the backup lives in.
+     *
+     * Asking the engine is the slow, correct path: on a first launch it waits for the chat list
+     * before deciding the account has no drive, and only then creates one. The answer is cached in
+     * settings so the second and later calls are a lookup.
+     */
+    private suspend fun storageChatIdForBackup(): Long {
+        val known = settings.storageChatId()
+        val chatId = client.ensureStorageChat(known.takeIf { it != 0L })
+        if (chatId != known) settings.setStorageChatId(chatId)
+        return chatId
+    }
+
+    /**
+     * Finds the backup message, if the drive has one.
+     *
+     * Paging is bounded rather than exhaustive: a backup is written by this app into a drive it
+     * created, so it is either on the newest page or was deleted. Two hundred pages of a hundred
+     * messages is already far past anything a real drive holds and stops a corrupted listing from
+     * turning into an endless scan.
+     */
+    private suspend fun findKeyBackup(chatId: Long): RemoteDocument? {
+        var fromMessageId = 0L
+        var pages = 0
+        while (pages++ < BACKUP_MAX_PAGES) {
+            val page = client.fetchDocuments(chatId, fromMessageId, BACKUP_PAGE_SIZE)
+            page.documents.firstOrNull {
+                it.fileName == PortableKeyBackupCodec.BACKUP_FILE_NAME ||
+                    it.caption.startsWith(KEY_BACKUP_MARKER)
+            }?.let { return it }
+            if (page.nextFromMessageId == 0L) return null
+            fromMessageId = page.nextFromMessageId
+        }
+        return null
+    }
+
+    /**
+     * Downloads and reads the backup blob.
+     *
+     * Null means "no backup in the drive", which the callers turn into advice; a failure to read
+     * the bytes after a successful download is an error instead, because those are different
+     * problems and only one of them is the user's to fix.
+     */
+    private suspend fun downloadKeyBackup(): ByteArray? {
+        val chatId = storageChatIdForBackup()
+        val document = findKeyBackup(chatId) ?: return null
+        var localPath: String? = null
+        client.downloadDocument(document.remoteFileId).collect { event ->
+            if (event is TelegramDownloadEvent.Completed) localPath = event.localPath
+        }
+        val path = localPath ?: error("the key backup downloaded without a file")
+        return readBytes(path) ?: error("the key backup is larger than this device will read")
+    }
+
     // ---- files ----------------------------------------------------------------------------
 
     /**
@@ -568,10 +870,26 @@ class IosAppFacade(
             // The raw documents are kept next to the snapshot: the cache stores the same rows in
             // its own shape, and a snapshot has already dropped the fields that mapping needs.
             val fetched = result.getOrNull()
+            // Bookkeeping messages share the channel with the user's files: the folder index and
+            // the key backup are both uploaded here. They are not files and must never become
+            // rows, or the drive would show a passphrase blob as if it were something to open.
+            val documents = fetched?.documents.orEmpty().filterNot { isInternalDocument(it) }
+            val nextFrom = fetched?.nextFromMessageId ?: 0L
             val page = fetched?.let {
-                FilePageSnapshot(it.documents.map { document -> document.toSnapshot() }, it.nextFromMessageId)
+                FilePageSnapshot(documents.map { document -> snapshotOf(document) }, nextFrom)
             }
             if (page != null && fetched != null) {
+                // A page that held nothing but bookkeeping messages says nothing at all about the
+                // files: the drive may be full, with the backup posted last. Writing it to the
+                // cache would record a newest id of zero, and the next launch would compare that
+                // against a real page and treat an untouched drive as emptied. So the cursor is
+                // passed on and the cache is left alone.
+                if (documents.isEmpty() && fetched.documents.isNotEmpty()) {
+                    val kept = _files.value[chatId].orEmpty()
+                    if (kept.isNotEmpty()) publishFiles(chatId, kept)
+                    deliver { onResult(FilePageSnapshot(kept, nextFrom), null) }
+                    return@launch
+                }
                 if (isFirstPage) {
                     val cached = cache.loadPage(chatId)
                     val newest = page.files.maxOfOrNull { it.messageId } ?: 0L
@@ -596,7 +914,7 @@ class IosAppFacade(
                             oldestMessageId = page.files.minOfOrNull { it.messageId } ?: 0L,
                             complete = page.nextFromMessageId == 0L,
                             cachedAtSeconds = currentTimeSeconds(),
-                            files = fetched.documents.map { it.toCached() },
+                            files = documents.map { it.toCached(isSealedCaption(it.caption)) },
                         ),
                     )
                     // Merged, not replaced. The cache-hit path above returns a cursor, so the
@@ -622,6 +940,16 @@ class IosAppFacade(
     /**
      * Streams a download, reporting progress into [downloads] so the shell can observe it without
      * the caller having to keep a callback alive while the list scrolls.
+     *
+     * An encrypted file is opened here, not by the shell: the key never leaves this class, and the
+     * path handed back is always a readable plaintext file. The decision is taken from the bytes -
+     * [IosFileCrypto.looksEncrypted] - rather than from the caption, because a caption can be lost
+     * (a message edited or forwarded without it) and handing out a container in that case would look
+     * like a corrupt download to the user.
+     *
+     * The download only reaches `COMPLETED` after decryption succeeds. Reporting completion when
+     * TDLib's transfer ends and then failing to open would leave a row that says it is saved and a
+     * file that cannot be opened, which is worse than an honest failure.
      */
     fun downloadFile(remoteFileId: String, onResult: (String?, String?) -> Unit) {
         if (activeDownloads.containsKey(remoteFileId)) {
@@ -630,6 +958,7 @@ class IosAppFacade(
         }
         val job = scope.launch {
             runCatching {
+                var fetched: String? = null
                 client.downloadDocument(remoteFileId).collect { event ->
                     when (event) {
                         is TelegramDownloadEvent.Progress -> updateDownload(remoteFileId) {
@@ -639,15 +968,17 @@ class IosAppFacade(
                                 state = DownloadState.DOWNLOADING
                             )
                         }
-                        is TelegramDownloadEvent.Completed -> updateDownload(remoteFileId) {
-                            it.copy(
-                                transferredBytes = event.sizeBytes,
-                                totalBytes = event.sizeBytes,
-                                state = DownloadState.COMPLETED,
-                                localPath = event.localPath
-                            )
-                        }
+                        is TelegramDownloadEvent.Completed -> fetched = event.localPath
                     }
+                }
+                val containerPath = fetched ?: error("the download produced no file")
+                val readable = openIfSealed(remoteFileId, containerPath)
+                updateDownload(remoteFileId) {
+                    it.copy(
+                        transferredBytes = it.totalBytes,
+                        state = DownloadState.COMPLETED,
+                        localPath = readable
+                    )
                 }
             }.onSuccess {
                 val path = _downloads.value[remoteFileId]?.localPath
@@ -660,6 +991,72 @@ class IosAppFacade(
             activeDownloads.remove(remoteFileId)
         }
         activeDownloads[remoteFileId] = job
+    }
+
+    /**
+     * Returns a path that can be opened, decrypting into the downloads directory when needed.
+     *
+     * Fragments of the transfer are reported through [DownloadSnapshot] while the container is
+     * opened so the bar keeps moving: decryption of a large video is not instant, and a bar that
+     * reaches 100% and then sits there reads as a hang.
+     *
+     * The container itself is left in place. It belongs to TDLib's cache, which the engine evicts on
+     * its own schedule; deleting a file the engine believes it owns is how you get an inconsistent
+     * cache and a re-download of everything.
+     */
+    private fun openIfSealed(remoteFileId: String, containerPath: String): String {
+        if (!fileCrypto.looksEncrypted(containerPath)) return containerPath
+
+        val key = wrappedKeys.get(CryptoKeys.CONTENT)
+            ?: throw IllegalStateException(
+                "This file is encrypted and this device has no key for it. " +
+                    "Restore the key backup to open it."
+            )
+
+        makeDirectory(directories.downloads)
+        val name = _files.value.values.asSequence()
+            .flatten()
+            .firstOrNull { it.remoteFileId == remoteFileId }
+            ?.fileName
+            ?.takeIf { it.isNotBlank() }
+            ?: "download"
+        val target = uniquePath(directories.downloads, name)
+        fileCrypto.decryptFile(
+            key = key,
+            sourcePath = containerPath,
+            targetPath = target,
+            onProgress = { plainBytes ->
+                updateDownload(remoteFileId) {
+                    it.copy(
+                        // The numerator is plaintext and the denominator is the container's total,
+                        // so the last frames are under-reported rather than the bar overshooting.
+                        transferredBytes = plainBytes.coerceAtMost(it.totalBytes),
+                        state = DownloadState.DOWNLOADING,
+                    )
+                }
+            },
+        )
+        return target
+    }
+
+    /**
+     * A path in [directory] that does not exist yet.
+     *
+     * Numbers the copy instead of overwriting: downloading the same file twice is a normal thing to
+     * do, and silently replacing the first download would delete a file the user may still be using.
+     */
+    private fun uniquePath(directory: String, name: String): String {
+        val first = "$directory/$name"
+        if (!fileExists(first)) return first
+        val dot = name.lastIndexOf('.')
+        val stem = if (dot > 0) name.substring(0, dot) else name
+        val suffix = if (dot > 0) name.substring(dot) else ""
+        var index = 2
+        while (true) {
+            val candidate = "$directory/$stem ($index)$suffix"
+            if (!fileExists(candidate)) return candidate
+            index++
+        }
     }
 
     /**
@@ -712,41 +1109,16 @@ class IosAppFacade(
         }
         scope.launch {
             val failure = runCatching {
-                client.uploadMedia(
-                    chatId = chatId,
+                sendOne(
+                    localId = localId,
                     localPath = localPath,
                     fileName = fileName,
                     mimeType = mimeType,
-                    caption = "",
-                    kind = TelegramMediaKind.fromMimeType(mimeType),
                     width = width,
                     height = height,
                     durationSeconds = durationSeconds,
-                ).collect { event ->
-                    when (event) {
-                        is TelegramUploadEvent.Started -> updateUpload(localId) {
-                            it.copy(state = UploadState.UPLOADING)
-                        }
-                        is TelegramUploadEvent.Progress -> updateUpload(localId) {
-                            it.copy(
-                                state = UploadState.UPLOADING,
-                                transferredBytes = event.transferredBytes,
-                                totalBytes = if (event.totalBytes > 0) event.totalBytes else it.totalBytes,
-                            )
-                        }
-                        is TelegramUploadEvent.Completed -> {
-                            val document = event.document
-                            insertUploaded(chatId, document)
-                            // The row is retired here rather than kept as a "completed" entry: the
-                            // file is now a real row in the list, so a second row for the same
-                            // upload would be a duplicate on screen and would accumulate for as
-                            // long as the app runs. The shell knows the transfer it started, so it
-                            // does not need this record to decide whether to scroll.
-                            _uploads.value = _uploads.value - localId
-                            publishUploads()
-                        }
-                    }
-                }
+                    chatId = chatId,
+                )
             }.exceptionOrNull()
             if (failure != null) {
                 updateUpload(localId) {
@@ -758,6 +1130,177 @@ class IosAppFacade(
             }
             val message = failure?.let { it.message ?: it::class.simpleName }
             deliver { onResult(message) }
+        }
+    }
+
+    /**
+     * Seals a file when encryption is on, builds the caption, and sends one message.
+     *
+     * Pulled out of [uploadFile] so the retry path reuses it: a retry has to take the same decision
+     * about sealing as the first attempt, and duplicating that logic is how one of the two paths
+     * ends up uploading plaintext into a drive the user believes is encrypted.
+     *
+     * Three things change when the file is sealed, and all three matter:
+     *
+     * - The bytes sent are the container, so the file name gets a `.tde` suffix. TDLib infers the
+     *   media type from the path, and a `.mp4` name over encrypted bytes would be stored as a video
+     *   whose preview generation then fails on garbage.
+     * - The MIME type becomes `application/octet-stream` for the same reason.
+     * - `sizeBytes` in the manifest stays the *plaintext* size, because that is what the list shows
+     *   and what a download of the plaintext will produce. The container is larger by design, and
+     *   reporting that would make every encrypted file look bigger than it is.
+     *
+     * The staging copy is deleted in `finally` on every path: a failed upload that leaves it behind
+     * silently doubles the disk cost of the largest files, and those are exactly the ones a user
+     * retries.
+     */
+    private suspend fun sendOne(
+        localId: String,
+        localPath: String,
+        fileName: String,
+        mimeType: String,
+        width: Int,
+        height: Int,
+        durationSeconds: Int,
+        chatId: Long,
+    ) {
+        val plainSize = runCatching { fileSizeOf(localPath) }.getOrDefault(0L)
+        require(plainSize > 0L) { "cannot upload a missing or empty file" }
+
+        // Same gate as the JVM transfer path: a sealed upload requires both the switch and a
+        // passphrase backup. See IosSettings for why the backup cannot be optional.
+        val encrypt = settings.shouldEncryptUploads()
+        val effectiveMime = mimeType.ifEmpty { mimeTypeOf(fileName) }
+        val nowMillis = currentTimeSeconds() * 1000L
+        val manifest = RemoteFileManifest(
+            fileId = newFileId(),
+            name = fileName,
+            // This build has no folder tree, so a file always sits at the drive root.
+            folderPath = "",
+            folderId = null,
+            mimeType = effectiveMime,
+            sizeBytes = plainSize,
+            contentHash = null,
+            hidden = false,
+            archived = false,
+            favorite = false,
+            trashedAt = null,
+            encrypted = encrypt,
+            createdAt = nowMillis,
+            modifiedAt = nowMillis,
+            width = width.takeIf { it > 0 },
+            height = height.takeIf { it > 0 },
+            durationMs = durationSeconds.takeIf { it > 0 }?.toLong()?.times(1000L),
+        )
+        val caption = manifestCodec.encode(manifest, encrypt)
+
+        var staging: String? = null
+        try {
+            val uploadPath: String
+            val uploadName: String
+            val uploadMime: String
+            if (encrypt) {
+                val stagingDir = directories.datastore + "/staging"
+                makeDirectory(stagingDir)
+                val sealed = "$stagingDir/${manifest.fileId}.tde"
+                staging = sealed
+                val key = wrappedKeys.getOrCreate(CryptoKeys.CONTENT)
+                fileCrypto.encryptFile(
+                    key = key,
+                    sourcePath = localPath,
+                    targetPath = sealed,
+                    randomBytes = { size -> secureRandom.nextBytes(size) },
+                )
+                // Named by the file id, not the original name: the name already travels in the
+                // caption, and putting the user's filename on a Telegram document would leak it
+                // into the chat's file list.
+                uploadPath = sealed
+                uploadName = manifest.fileId + ".tde"
+                uploadMime = "application/octet-stream"
+            } else {
+                uploadPath = localPath
+                uploadName = fileName
+                uploadMime = effectiveMime
+            }
+
+            // A sealed payload is never a photo or a video, so it goes out as a document; the
+            // dimension hints would be meaningless and TDLib would reject a 0x0 video anyway.
+            val kind = if (encrypt) {
+                TelegramMediaKind.DOCUMENT
+            } else {
+                TelegramMediaKind.fromMimeType(uploadMime)
+            }
+
+            client.uploadMedia(
+                chatId = chatId,
+                localPath = uploadPath,
+                fileName = uploadName,
+                mimeType = uploadMime,
+                caption = caption,
+                kind = kind,
+                width = if (encrypt) 0 else width,
+                height = if (encrypt) 0 else height,
+                durationSeconds = if (encrypt) 0 else durationSeconds,
+            ).collect { event ->
+                when (event) {
+                    is TelegramUploadEvent.Started -> updateUpload(localId) {
+                        it.copy(state = UploadState.UPLOADING)
+                    }
+                    is TelegramUploadEvent.Progress -> updateUpload(localId) {
+                        it.copy(
+                            state = UploadState.UPLOADING,
+                            // Reported against the plaintext denominator so a sealed file does
+                            // not appear to start at 90% and crawl. The container is a percent
+                            // or so larger than the payload.
+                            transferredBytes = scaleToPlain(
+                                event.transferredBytes,
+                                event.totalBytes,
+                                plainSize,
+                            ),
+                            totalBytes = if (event.totalBytes > 0) plainSize else it.totalBytes,
+                        )
+                    }
+                    is TelegramUploadEvent.Completed -> {
+                        insertUploaded(chatId, event.document)
+                        // The row is retired here rather than kept as a "completed" entry: the
+                        // file is now a real row in the list, so a second row for the same
+                        // upload would be a duplicate on screen and would accumulate for as
+                        // long as the app runs. The shell knows the transfer it started, so it
+                        // does not need this record to decide whether to scroll.
+                        _uploads.value = _uploads.value - localId
+                        publishUploads()
+                    }
+                }
+            }
+        } finally {
+            staging?.let { fileCrypto.discard(it) }
+        }
+    }
+
+    /**
+     * Maps a container's byte counts onto the plaintext denominator.
+     *
+     * Only used for the progress bar. When TDLib has not reported a total there is nothing to
+     * scale by, so the raw figure passes through and the bar sits at 0 until the first real
+     * report - which is the same behaviour as before, and better than dividing by zero.
+     */
+    private fun scaleToPlain(transferred: Long, container: Long, plain: Long): Long {
+        if (container <= 0L || plain <= 0L) return transferred
+        return (transferred.toDouble() / container.toDouble() * plain.toDouble()).toLong()
+            .coerceIn0(plain)
+    }
+
+    private fun Long.coerceIn0(max: Long): Long = coerceAtLeast(0L).coerceAtMost(max)
+
+    /** A random 32-hex-character id, the same shape the JVM entities use. */
+    private fun newFileId(): String {
+        val bytes = secureRandom.nextBytes(16)
+        return buildString(32) {
+            for (byte in bytes) {
+                val value = byte.toInt() and 0xFF
+                append(HEX[value ushr 4])
+                append(HEX[value and 0x0F])
+            }
         }
     }
 
@@ -859,8 +1402,72 @@ class IosAppFacade(
         )
     }
 
+    /**
+     * Everything the list needs to know about a row, resolved from its caption.
+     *
+     * The caption is the record, not a label: a file is named `<fileId>.tde` on Telegram once it is
+     * sealed, so `document.fileName` would show a hex string instead of the user's name. When a
+     * manifest is present its `name`, `mimeType` and `sizeBytes` win, because those describe the
+     * file the user actually has, while the document describes the container.
+     *
+     * A caption that is neither prefix - a message typed by hand, or a file from another app in the
+     * same channel - is not treated as opaque or locked: it simply has no manifest, so the document's
+     * own fields are the truth.
+     */
+    private fun manifestOf(caption: String): RemoteFileManifest? = manifestCodec.decode(caption)
+
+    private fun isSealedCaption(caption: String): Boolean = manifestCodec.isEncryptedManifest(caption)
+
+    /**
+     * True for the app's own bookkeeping messages: the key backup and the folder index.
+     *
+     * Matched on both the name and the caption marker. The name is what this build writes, the
+     * marker survives a rename by another client, and a file the user uploaded that merely happens
+     * to be called something else is not swept up. The names are the same ones the client counts
+     * separately, so a drive's badge and its list agree.
+     */
+    private fun isInternalDocument(document: RemoteDocument): Boolean =
+        document.fileName == RemoteFolderState.FILE_NAME ||
+            document.fileName == PortableKeyBackupCodec.BACKUP_FILE_NAME ||
+            document.caption.startsWith(KEY_BACKUP_MARKER) ||
+            document.caption.startsWith(FOLDER_INDEX_MARKER)
+
+    private fun isLockedCaption(caption: String): Boolean = manifestCodec.isLocked(caption)
+
+    /**
+     * Turns a Telegram message into a list row, preferring the manifest over the document.
+     *
+     * Everything that differs between a plain and a sealed upload is reconciled here so the rest of
+     * the class never has to ask "but is this one encrypted?": [FileSnapshot.encrypted] and
+     * [FileSnapshot.locked] are filled in from the caption, the name comes from the manifest when
+     * one is readable, and the size is the plaintext size rather than the container's.
+     *
+     * A sealed caption whose key is missing decodes to nothing, so the name falls back to the
+     * document's - which is the file id, not the user's name. Showing that is deliberate: it says
+     * the name is unavailable rather than inventing one, and the row is marked locked so the shell
+     * offers the restore flow instead of an open that would fail.
+     */
+    private fun snapshotOf(document: RemoteDocument): FileSnapshot {
+        val manifest = manifestOf(document.caption)
+        val sealed = isSealedCaption(document.caption)
+        val locked = sealed && manifest == null && isLockedCaption(document.caption)
+        val name = manifest?.name ?: document.fileName.removeSuffix(SEALED_SUFFIX)
+        return FileSnapshot(
+            chatId = document.chatId,
+            messageId = document.messageId,
+            remoteFileId = document.remoteFileId,
+            fileName = name,
+            mimeType = manifest?.mimeType ?: document.mimeType,
+            sizeBytes = manifest?.sizeBytes ?: document.sizeBytes,
+            caption = document.caption,
+            dateSeconds = document.dateSeconds,
+            encrypted = sealed || (manifest?.encrypted ?: false),
+            locked = locked,
+        )
+    }
+
     private fun insertUploaded(chatId: Long, document: RemoteDocument) {
-        val snapshot = document.toSnapshot()
+        val snapshot = snapshotOf(document)
         val existing = _files.value[chatId].orEmpty()
         // Newest first, and a duplicate message id (a re-send that reused the same file) replaces
         // its old row instead of appearing twice.
@@ -869,7 +1476,7 @@ class IosAppFacade(
         runCatching {
             val page = cache.loadPage(chatId)
             val files = buildList {
-                document.toCached().let { add(it) }
+                document.toCached(isSealedCaption(document.caption)).let { add(it) }
                 page?.files?.filterNot { it.messageId == document.messageId }?.let { addAll(it) }
             }
             cache.storePage(
@@ -1115,7 +1722,23 @@ data class FileSnapshot(
     val mimeType: String,
     val sizeBytes: Long,
     val caption: String,
-    val dateSeconds: Int
+    val dateSeconds: Int,
+    /**
+     * Whether the bytes on Telegram are a container rather than the file itself.
+     *
+     * Taken from the manifest inside the caption, not guessed from the MIME type: an encrypted
+     * upload deliberately goes out as `application/octet-stream`, but so does a zip the user
+     * uploaded without encryption, and only one of those needs a key to open.
+     */
+    val encrypted: Boolean = false,
+    /**
+     * True when the caption is sealed and this device holds no content key.
+     *
+     * Distinct from [encrypted] because the row is still worth listing - the name and size come
+     * from the manifest, which is readable - but opening it would fail. Telling the user that
+     * before they tap is the whole point of carrying the flag this far.
+     */
+    val locked: Boolean = false
 ) {
     /**
      * Whether asking Telegram for a preview is worth a round trip.
@@ -1132,6 +1755,29 @@ data class FilePageSnapshot(
     val files: List<FileSnapshot>,
     /** 0 means the drive has been read to the end. */
     val nextFromMessageId: Long
+)
+
+/**
+ * What the encryption settings screen needs.
+ *
+ * [hasContentKey] and [keyBackupCreated] are separate answers to questions that look alike: the
+ * first says whether this device can open what is already sealed, the second whether a backup
+ * exists anywhere. A fresh install has neither; a device that just restored has both; a device
+ * whose key file was lost has the backup but not the key.
+ */
+data class SettingsSnapshot(
+    val encryptFiles: Boolean,
+    val encryptThumbnails: Boolean,
+    val keyBackupCreated: Boolean,
+    val hasContentKey: Boolean,
+    /**
+     * True when the Keychain root key was missing and had to be minted again.
+     *
+     * The shell writes [IosAppFacade.rootKeyBase64ToPersist] back in that case. Surfaced here too
+     * so the settings screen can explain why previously stored credentials stopped working, rather
+     * than leaving the user to conclude the app forgot their API hash.
+     */
+    val rootKeyWasRecreated: Boolean
 )
 
 data class DownloadSnapshot(
@@ -1205,17 +1851,6 @@ private fun StorageChannel.toSnapshot() = DriveSnapshot(
     photoPath = photoPath.orEmpty()
 )
 
-private fun RemoteDocument.toSnapshot() = FileSnapshot(
-    chatId = chatId,
-    messageId = messageId,
-    remoteFileId = remoteFileId,
-    fileName = fileName,
-    mimeType = mimeType,
-    sizeBytes = sizeBytes,
-    caption = caption,
-    dateSeconds = dateSeconds
-)
-
 private fun IosDriveCache.CachedFile.toSnapshot(chatId: Long) = FileSnapshot(
     chatId = chatId,
     messageId = messageId,
@@ -1224,10 +1859,21 @@ private fun IosDriveCache.CachedFile.toSnapshot(chatId: Long) = FileSnapshot(
     mimeType = mimeType,
     sizeBytes = sizeBytes,
     caption = caption,
-    dateSeconds = dateSeconds
+    dateSeconds = dateSeconds,
+    encrypted = encrypted,
+    // The cache cannot answer this: whether a key is present NOW is a live question, and a cached
+    // "locked" would stay wrong after the user restores their backup. The shell re-derives it from
+    // the caption on the network answer that always follows a cache hit.
+    locked = false,
 )
 
-private fun RemoteDocument.toCached() = IosDriveCache.CachedFile(
+/**
+ * Caches a document, recording whether its bytes are sealed.
+ *
+ * The flag is passed in rather than derived from the caption here because the decision belongs to
+ * the facade, which owns the codec: this is a top-level function, so it can only be told.
+ */
+private fun RemoteDocument.toCached(encrypted: Boolean) = IosDriveCache.CachedFile(
     messageId = messageId,
     remoteFileId = remoteFileId,
     fileName = fileName,
@@ -1236,6 +1882,7 @@ private fun RemoteDocument.toCached() = IosDriveCache.CachedFile(
     caption = caption,
     dateSeconds = dateSeconds,
     mediaKind = mediaKind.name,
+    encrypted = encrypted,
 )
 
 private fun DriveSnapshot.toCached(countedAtSeconds: Long) = IosDriveCache.CachedDrive(

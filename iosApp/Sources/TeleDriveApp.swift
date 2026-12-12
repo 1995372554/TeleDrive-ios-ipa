@@ -69,6 +69,11 @@ final class AppModel: ObservableObject {
     /// happened when this was a Bool set before the send and cleared only on success.
     var uploadInProgress: Bool { uploads.contains { $0.isUploading } }
 
+    /// The encryption screen's state, refreshed on demand rather than pushed: the facade owns it
+    /// and nothing else changes it, so a read whenever the sheet opens is cheaper and less error
+    /// prone than another observer callback to thread through.
+    @Published var settings: SettingsSnapshot?
+
     private var facade: IosAppFacade?
     /// Held so the observer outlives the call that registered it and cannot be deallocated
     /// while Kotlin still holds a reference to it.
@@ -518,6 +523,57 @@ final class AppModel: ObservableObject {
 
     func cancel(_ file: FileSnapshot) {
         facade?.cancelDownload(remoteFileId: file.remoteFileId)
+    }
+
+    // ---- encryption settings --------------------------------------------------------------
+
+    /// Reads the current switches and key state.
+    ///
+    /// Called both when the sheet opens and after every change, so the screen always renders what
+    /// the facade actually holds rather than what the last tap assumed.
+    func reloadSettings() {
+        settings = facade?.settingsSnapshot()
+    }
+
+    func setEncryptFiles(_ enabled: Bool, done: @escaping (String?) -> Void) {
+        facade?.setEncryptFiles(enabled: enabled, onResult: { [weak self] message in
+            if let message { self?.lastError = message }
+            self?.reloadSettings()
+            done(message)
+        })
+    }
+
+    func setEncryptThumbnails(_ enabled: Bool, done: @escaping (String?) -> Void) {
+        facade?.setEncryptThumbnails(enabled: enabled, onResult: { [weak self] message in
+            if let message { self?.lastError = message }
+            self?.reloadSettings()
+            done(message)
+        })
+    }
+
+    /// Writes the passphrase-protected content key into the drive.
+    ///
+    /// The passphrase is not kept anywhere in the shell. It exists for the duration of this call
+    /// and the one that restores, and that is the point: the whole backup scheme assumes only the
+    /// user holds it.
+    func createKeyBackup(passphrase: String, hint: String, done: @escaping (String?) -> Void) {
+        facade?.createKeyBackup(passphrase: passphrase, hint: hint, onResult: { [weak self] message in
+            if let message { self?.lastError = message }
+            self?.reloadSettings()
+            done(message)
+        })
+    }
+
+    func restoreKeyBackup(passphrase: String, done: @escaping (String?) -> Void) {
+        facade?.restoreKeyBackup(passphrase: passphrase, onResult: { [weak self] message in
+            if let message { self?.lastError = message }
+            self?.reloadSettings()
+            done(message)
+        })
+    }
+
+    func loadKeyBackupHint(done: @escaping (String?, String?) -> Void) {
+        facade?.loadKeyBackupHint(onResult: done)
     }
 
     /// Reached from the facade exactly on the main thread.

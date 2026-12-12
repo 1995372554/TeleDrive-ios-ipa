@@ -34,6 +34,15 @@ class IosStorageDirectories(
     val datastore: String = join(root, "datastore")
 
     /**
+     * Sealed copies of the per-purpose keys, one file each.
+     *
+     * Under `root` rather than `caches`: losing these to a storage-pressure reclaim would make
+     * every file already encrypted under them unreadable, and the content key cannot be minted
+     * again without orphaning that data.
+     */
+    val keys: String = join(root, "keys")
+
+    /**
      * Where the shell's own listings are cached.
      *
      * Under `datastore` rather than `caches` on purpose: the system empties `caches` whenever it
@@ -48,7 +57,7 @@ class IosStorageDirectories(
     /** Every directory the app expects to exist, in creation order. */
     fun all(): List<String> = listOf(
         root, databases, tdlibDatabase, tdlibFiles, thumbnails, debugLogs, datastore, driveCache,
-        downloads
+        keys, downloads
     )
 
     private fun join(base: String, child: String): String =

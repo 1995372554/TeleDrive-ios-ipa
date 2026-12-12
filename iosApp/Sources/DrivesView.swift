@@ -7,6 +7,7 @@ struct DrivesView: View {
     @EnvironmentObject private var model: AppModel
     @State private var creating = false
     @State private var name = ""
+    @State private var showingSettings = false
 
     var body: some View {
         List {
@@ -54,12 +55,23 @@ struct DrivesView: View {
         .toolbar {
             ToolbarItem(placement: .navigationBarTrailing) {
                 Button {
+                    model.reloadSettings()
+                    showingSettings = true
+                } label: {
+                    Image(systemName: "gearshape")
+                }
+            }
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button {
                     name = ""
                     creating = true
                 } label: {
                     Image(systemName: "plus")
                 }
             }
+        }
+        .sheet(isPresented: $showingSettings) {
+            EncryptionSettingsView()
         }
         .alert("新建驱动器", isPresented: $creating) {
             TextField("名称", text: $name)
@@ -354,6 +366,11 @@ private struct FileRow: View {
                         Image(systemName: iconName)
                             .foregroundStyle(.secondary)
                         Text(file.fileName).lineLimit(1)
+                        if file.encrypted {
+                            Image(systemName: file.locked ? "lock.slash" : "lock.fill")
+                                .font(.caption)
+                                .foregroundStyle(file.locked ? Color.orange : Color.secondary)
+                        }
                     }
                     HStack {
                         Text(sizeText).font(.caption).foregroundStyle(.secondary)
@@ -472,6 +489,9 @@ private struct FileDetailView: View {
                         detail("类型", file.mimeType.isEmpty ? "未知" : file.mimeType)
                         detail("大小", sizeText)
                         detail("上传时间", dateText)
+                        if file.encrypted {
+                            detail("加密", file.locked ? "已加密（本机缺少密钥）" : "已加密")
+                        }
                         if !file.caption.isEmpty {
                             detail("说明", file.caption)
                         }

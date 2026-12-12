@@ -3,6 +3,7 @@ package com.drdisagree.teledrive.ios
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.addressOf
 import kotlinx.cinterop.usePinned
+import platform.Foundation.NSFileManager
 import platform.posix.fclose
 import platform.posix.fopen
 import platform.posix.fread
@@ -13,6 +14,8 @@ import platform.posix.remove
 import platform.posix.rename
 import platform.posix.rewind
 import platform.posix.SEEK_END
+import platform.posix.access
+import platform.posix.F_OK
 
 /**
  * Whole-file byte helpers built on `platform.posix`.
@@ -97,4 +100,40 @@ internal fun fileSize(path: String): Long {
     } finally {
         fclose(stream)
     }
+}
+
+/**
+ * True when [path] names something this process can open.
+ *
+ * `access(path, F_OK)` asks the same question a later `fopen` would, without creating anything.
+ * Used to tell "the key was never written" from "the key exists but will not unwrap"; those two
+ * states recover differently.
+ */
+@OptIn(ExperimentalForeignApi::class)
+internal fun fileExists(path: String): Boolean = access(path, F_OK) == 0
+
+/**
+ * Creates [path] and any missing parents, tolerating one that already exists.
+ *
+ * iOS reports a write into a missing container subdirectory as a failure rather than creating it,
+ * so the key store cannot rely on `fopen` to make its own directory.
+ *
+ * Foundation rather than `mkdir`: Darwin declares `mode_t` as `unsigned short`, so the POSIX call
+ * takes a `UShort` where every other platform takes a `UInt`, and a literal written for one is a
+ * type error on the other. `NSFileManager` also creates the intermediate directories itself, which
+ * is the behaviour needed here anyway - `staging/` under `datastore/` is created on the first
+ * encrypted upload, after the launch-time directory pass has already run.
+ *
+ * The result is deliberately ignored: "already exists" is reported the same way as a real failure,
+ * and the write that follows is what surfaces an unwritable path.
+ */
+@OptIn(ExperimentalForeignApi::class)
+internal fun makeDirectory(path: String) {
+    if (path.isEmpty() || fileExists(path)) return
+    NSFileManager.defaultManager.createDirectoryAtPath(
+        path,
+        true,
+        null,
+        null,
+    )
 }
