@@ -24,6 +24,7 @@ import com.drdisagree.teledrive.core.telegram.TelegramUser
 import com.drdisagree.teledrive.core.telegram.tdjson.CInteropTdJsonTransport
 import com.drdisagree.teledrive.core.telegram.tdjson.TdJsonTelegramClient
 import com.drdisagree.teledrive.core.telegram.tdjson.base64Encode
+import com.drdisagree.teledrive.data.remote.telegram.IndexSnapshotFile
 import com.drdisagree.teledrive.data.remote.telegram.PortableManifestCodec
 import com.drdisagree.teledrive.data.remote.telegram.RemoteFileManifest
 import com.drdisagree.teledrive.data.remote.telegram.RemoteFolderState
@@ -217,6 +218,20 @@ class IosAppFacade(
      * what removes the blank pause, and the network answer only has to correct it afterwards.
      */
     private val cache = IosDriveCache(directories)
+
+    /**
+     * The drive index, which turns "list this channel" into one download.
+     *
+     * Telegram has no enumerate call, so a drive is normally read a screenful at a time and a large
+     * one needs dozens of searches before the list is whole. The JVM build writes a snapshot of the
+     * whole drive into the channel for exactly that reason and reads it back instead; the format is
+     * shared (`IndexSnapshotFile` in commonMain), so a drive indexed by Android opens here in one
+     * request, and one indexed here opens there.
+     *
+     * Optional by design: when there is no index, or it cannot be read, the paging path below is
+     * unchanged and still correct.
+     */
+    private val index = IosIndexSnapshot(directories, client, ::isInternalDocument)
 
     /**
      * Local renames and empty groups only.
@@ -1194,11 +1209,16 @@ class IosAppFacade(
             // The raw documents are kept next to the snapshot: the cache stores the same rows in
             // its own shape, and a snapshot has already dropped the fields that mapping needs.
             val fetched = result.getOrNull()
-            // Bookkeeping messages share the channel with the user's files: the folder index and
-            // the key backup are both uploaded here. They are not files and must never become
-            // rows, or the drive would show a passphrase blob as if it were something to open.
+            // Bookkeeping messages share the channel with the user's files: the folder index, the
+            // key backup and the drive index are all uploaded here. They are not files and must
+            // never become rows, or the drive would show a passphrase blob as if it were something
+            // to open.
             val documents = fetched?.documents.orEmpty().filterNot { isInternalDocument(it) }
             val nextFrom = fetched?.nextFromMessageId ?: 0L
+            // Everything this launch has seen, so reaching the end can become an index. The raw
+            // page goes in, index messages included: the accumulator splits them out itself, and
+            // without that the index message would have to be found again by pointer only.
+            if (fetched != null) index.note(chatId, fetched.documents)
             val page = fetched?.let {
                 FilePageSnapshot(documents.map { document -> snapshotOf(document) }, nextFrom)
             }
@@ -1230,6 +1250,41 @@ class IosAppFacade(
                         deliver { onResult(kept, null) }
                         return@launch
                     }
+                    // Nothing cached on this device. The drive may still carry an index written by
+                    // this build or by Android, which turns the whole channel into one download
+                    // instead of a page per screenful. Only when there is no cache: an index is a
+                    // listing taken at some moment, and preferring it over a newer local cache
+                    // would bring back files the user has since deleted.
+                    if (cached == null) {
+                        val restored = runCatching { index.load(chatId) }
+                            .getOrNull()
+                            ?.takeIf { it.isNotEmpty() }
+                        if (restored != null) {
+                            cache.storePage(
+                                chatId,
+                                IosDriveCache.CachedPage(
+                                    chatId = chatId,
+                                    newestMessageId = restored.maxOf { it.messageId },
+                                    oldestMessageId = restored.minOf { it.messageId },
+                                    // Marked incomplete on purpose: the cursor still comes from the
+                                    // network page below, and a later scroll must be able to ask
+                                    // the channel for what the index might have missed.
+                                    complete = false,
+                                    cachedAtSeconds = currentTimeSeconds(),
+                                    files = restored.map {
+                                        it.toCached(
+                                            isSealedCaption(it.caption),
+                                            manifestOf(it.caption)?.folderPath.orEmpty(),
+                                        )
+                                    },
+                                ),
+                            )
+                            val rows = restored.map { document -> snapshotOf(document) }
+                            publishFiles(chatId, rows)
+                            deliver { onResult(FilePageSnapshot(rows, 0L), null) }
+                            return@launch
+                        }
+                    }
                     cache.storePage(
                         chatId,
                         IosDriveCache.CachedPage(
@@ -1254,6 +1309,15 @@ class IosAppFacade(
                     val merged = _files.value[chatId].orEmpty() + page.files
                         .filterNot { fresh -> _files.value[chatId].orEmpty().any { it.messageId == fresh.messageId } }
                     publishFiles(chatId, merged)
+                }
+                // The cursor ran out, so this launch has now seen the whole channel and the pages
+                // it gathered are worth writing down as an index. Launched separately because it
+                // uploads: the list must not wait for a bookkeeping file to appear.
+                if (nextFrom == 0L) {
+                    scope.launch {
+                        runCatching { index.refreshIfComplete(chatId) }
+                            .onFailure { SafeLog.w(TAG, "index refresh failed", it) }
+                    }
                 }
             }
             val message = result.exceptionOrNull()?.message
@@ -1845,18 +1909,24 @@ class IosAppFacade(
     private fun isSealedCaption(caption: String): Boolean = manifestCodec.isEncryptedManifest(caption)
 
     /**
-     * True for the app's own bookkeeping messages: the key backup and the folder index.
+     * True for the app's own bookkeeping messages: the key backup, the folder index and the drive
+     * index.
      *
      * Matched on both the name and the caption marker. The name is what this build writes, the
      * marker survives a rename by another client, and a file the user uploaded that merely happens
      * to be called something else is not swept up. The names are the same ones the client counts
      * separately, so a drive's badge and its list agree.
+     *
+     * The drive index has to be in this list even though it is read: it is a listing of the other
+     * messages, and showing it as a row would put a file in the drive that the drive does not have.
      */
     private fun isInternalDocument(document: RemoteDocument): Boolean =
         document.fileName == RemoteFolderState.FILE_NAME ||
             document.fileName == PortableKeyBackupCodec.BACKUP_FILE_NAME ||
+            document.fileName == IndexSnapshotFile.FILE_NAME ||
             document.caption.startsWith(KEY_BACKUP_MARKER) ||
-            document.caption.startsWith(FOLDER_INDEX_MARKER)
+            document.caption.startsWith(FOLDER_INDEX_MARKER) ||
+            document.caption.startsWith(IndexSnapshotFile.MARKER)
 
     private fun isLockedCaption(caption: String): Boolean = manifestCodec.isLocked(caption)
 
