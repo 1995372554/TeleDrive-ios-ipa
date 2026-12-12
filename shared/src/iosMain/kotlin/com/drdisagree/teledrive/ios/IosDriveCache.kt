@@ -49,6 +49,13 @@ internal class IosDriveCache(private val directories: IosStorageDirectories) {
          * would cost a search on the very launch that upgraded.
          */
         val encrypted: Boolean = false,
+        /**
+         * The manifest's folder, so the cached page can draw its groups before the network answers.
+         *
+         * Defaulted for the same reason as [encrypted]: a page written by an older build decodes as
+         * "drive root" instead of being dropped, and the next fetch corrects it.
+         */
+        val folderPath: String = "",
     )
 
     /**

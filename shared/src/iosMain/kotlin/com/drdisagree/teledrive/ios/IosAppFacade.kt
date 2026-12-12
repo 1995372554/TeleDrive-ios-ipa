@@ -216,6 +216,15 @@ class IosAppFacade(
      */
     private val cache = IosDriveCache(directories)
 
+    /**
+     * Local renames and empty groups only.
+     *
+     * The groups themselves are read from the manifests already in the channel, so this holds
+     * nothing that could not be reconstructed: lose the file and every group a file belongs to is
+     * still there. What would be lost is a rename or an empty group the user made on this device.
+     */
+    private val fileGroups = IosFileGroups(directories)
+
     // StateFlow does not bridge usefully to Swift: it exports as an opaque object with no
     // subscription SwiftUI can drive a redraw from. The shell registers an observer instead and
     // is pushed values on the main thread, which is what SwiftUI requires for state mutation.
@@ -1044,7 +1053,7 @@ class IosAppFacade(
                             oldestMessageId = page.files.minOfOrNull { it.messageId } ?: 0L,
                             complete = page.nextFromMessageId == 0L,
                             cachedAtSeconds = currentTimeSeconds(),
-                            files = documents.map { it.toCached(isSealedCaption(it.caption)) },
+                            files = documents.map { it.toCached(isSealedCaption(it.caption), manifestOf(it.caption)?.folderPath.orEmpty()) },
                         ),
                     )
                     // Merged, not replaced. The cache-hit path above returns a cursor, so the
@@ -1065,6 +1074,101 @@ class IosAppFacade(
             val message = result.exceptionOrNull()?.message
             deliver { onResult(page, message) }
         }
+    }
+
+    /**
+     * The groups to show above a drive's files, derived from what is already in the channel.
+     *
+     * Every manifest the JVM build writes carries `folderPath`, so this needs no index of its own:
+     * the answer is rebuilt from the rows the list already has. Intermediate paths are included -
+     * "Photos" appears because "Photos/2024" exists - so the shell can draw a tree without guessing
+     * which levels are real. A path that only exists because the user created it here comes from
+     * [IosFileGroups] and is marked [GroupSnapshot.pinned].
+     *
+     * Always synchronous and always succeeds: this reads memory and one small local file, and a
+     * list that cannot show its groups should still show its files.
+     */
+    fun groups(chatId: Long): List<GroupSnapshot> {
+        val files = _files.value[chatId].orEmpty()
+        // Direct membership only: a file in "Photos/2024" counts for "Photos/2024", not for its
+        // parent, or a parent's badge would read as the total of everything beneath it.
+        val direct = files.map { it.folderPath }.filter { it.isNotEmpty() }.groupingBy { it }.eachCount()
+        val implied = LinkedHashSet<String>()
+        direct.keys.forEach { path ->
+            var prefix = path.substringBeforeLast('/', missingDelimiterValue = "")
+            while (prefix.isNotEmpty()) {
+                implied += prefix
+                prefix = prefix.substringBeforeLast('/', missingDelimiterValue = "")
+            }
+        }
+        val pinned = fileGroups.groups(chatId)
+        val pinnedPaths = pinned.map { it.path }.toSet()
+        // Shallowest first, so the tree reads top-down; ties are alphabetical so the order is
+        // stable between refreshes instead of following map iteration.
+        val allPaths = (direct.keys + implied + pinnedPaths)
+            .sortedWith(compareBy<String> { it.count { c -> c == '/' } }.thenBy { it.lowercase() })
+        return allPaths.map { path ->
+            val name = fileGroups.displayNameOf(chatId, path)
+            GroupSnapshot(
+                chatId = chatId,
+                path = path,
+                displayName = name,
+                depth = path.count { c -> c == '/' },
+                directFileCount = direct[path] ?: 0,
+                pinned = path in pinnedPaths,
+            )
+        }
+    }
+
+    /** Creates an empty group so the user can upload into it before it has any files. */
+    fun createGroup(chatId: Long, path: String, onResult: (String?) -> Unit) {
+        val clean = fileGroups.normalise(path)
+        if (clean == null) {
+            deliver { onResult("Enter a name for the group.") }
+            return
+        }
+        fileGroups.pin(chatId, clean)
+        deliver { onResult(null) }
+    }
+
+    /**
+     * Renames a group on this device only.
+     *
+     * The name lives in a local file, not in the channel: rewriting every manifest under the path
+     * would mean re-uploading messages, which would change their ids and lose the files' place in
+     * the list. So the rename is a display override, and another device keeps showing the path's
+     * last segment until it renames too. Said plainly in the UI rather than hidden.
+     */
+    fun renameGroup(chatId: Long, path: String, name: String, onResult: (String?) -> Unit) {
+        val clean = fileGroups.normalise(path)
+        if (clean == null) {
+            deliver { onResult("That group no longer exists.") }
+            return
+        }
+        if (name.isBlank()) {
+            deliver { onResult("Enter a name for the group.") }
+            return
+        }
+        fileGroups.rename(chatId, clean, name)
+        deliver { onResult(null) }
+    }
+
+    /** Hides an empty group the user created here; a group with files stays until they are moved. */
+    fun deleteGroup(chatId: Long, path: String, onResult: (String?) -> Unit) {
+        val clean = fileGroups.normalise(path)
+        if (clean == null) {
+            deliver { onResult("That group no longer exists.") }
+            return
+        }
+        val direct = _files.value[chatId].orEmpty().count { it.folderPath == clean }
+        if (direct > 0) {
+            // Deleting the label would not move the files, so the group would reappear on the next
+            // refresh - better to refuse than to pretend it worked.
+            deliver { onResult("This group still holds $direct file(s). Move them out first.") }
+            return
+        }
+        fileGroups.unpin(chatId, clean)
+        deliver { onResult(null) }
     }
 
     /**
@@ -1217,6 +1321,7 @@ class IosAppFacade(
         height: Int,
         durationSeconds: Int,
         chatId: Long,
+        folderPath: String,
         onResult: (String?) -> Unit,
     ) {
         val totalBytes = runCatching { fileSizeOf(localPath) }.getOrDefault(0L)
@@ -1235,6 +1340,7 @@ class IosAppFacade(
                 width = width,
                 height = height,
                 durationSeconds = durationSeconds,
+                folderPath = folderPath,
             )
         }
         scope.launch {
@@ -1248,6 +1354,7 @@ class IosAppFacade(
                     height = height,
                     durationSeconds = durationSeconds,
                     chatId = chatId,
+                    folderPath = folderPath,
                 )
             }.exceptionOrNull()
             if (failure != null) {
@@ -1293,6 +1400,7 @@ class IosAppFacade(
         height: Int,
         durationSeconds: Int,
         chatId: Long,
+        folderPath: String,
     ) {
         val plainSize = runCatching { fileSizeOf(localPath) }.getOrDefault(0L)
         require(plainSize > 0L) { "cannot upload a missing or empty file" }
@@ -1305,8 +1413,9 @@ class IosAppFacade(
         val manifest = RemoteFileManifest(
             fileId = newFileId(),
             name = fileName,
-            // This build has no folder tree, so a file always sits at the drive root.
-            folderPath = "",
+            // Carried in the caption rather than in a local index: this is what lets the Android
+            // build's groups show up here, and what lets a group made here show up there.
+            folderPath = folderPath,
             folderId = null,
             mimeType = effectiveMime,
             sizeBytes = plainSize,
@@ -1445,6 +1554,7 @@ class IosAppFacade(
             height = 0,
             durationSeconds = 0,
             chatId = chatId,
+            folderPath = "",
             onResult = onResult,
         )
 
@@ -1528,6 +1638,7 @@ class IosAppFacade(
             height = pending.height,
             durationSeconds = pending.durationSeconds,
             chatId = pending.chatId,
+            folderPath = pending.folderPath,
             onResult = onResult,
         )
     }
@@ -1593,6 +1704,10 @@ class IosAppFacade(
             dateSeconds = document.dateSeconds,
             encrypted = sealed || (manifest?.encrypted ?: false),
             locked = locked,
+            // Grouping is read straight out of the manifest the other clients already write, so a
+            // drive filled by the Android build shows its groups here without any migration.
+            folderPath = manifest?.folderPath.orEmpty(),
+            folderId = manifest?.folderId,
         )
     }
 
@@ -1606,7 +1721,7 @@ class IosAppFacade(
         runCatching {
             val page = cache.loadPage(chatId)
             val files = buildList {
-                document.toCached(isSealedCaption(document.caption)).let { add(it) }
+                document.toCached(isSealedCaption(document.caption), manifestOf(document.caption)?.folderPath.orEmpty()).let { add(it) }
                 page?.files?.filterNot { it.messageId == document.messageId }?.let { addAll(it) }
             }
             cache.storePage(
@@ -1814,7 +1929,14 @@ data class UploadSnapshot(
      */
     val width: Int = 0,
     val height: Int = 0,
-    val durationSeconds: Int = 0
+    val durationSeconds: Int = 0,
+    /**
+     * The group this upload belongs to, carried through so a retry lands in the same place.
+     *
+     * Empty means the drive root. Without it a retried upload would silently reappear at the root,
+     * which looks like the group was lost rather than like the retry worked.
+     */
+    val folderPath: String = ""
 ) {
     val isUploading: Boolean get() = state == UploadState.UPLOADING
     val isCompleted: Boolean get() = state == UploadState.COMPLETED
@@ -1868,7 +1990,16 @@ data class FileSnapshot(
      * from the manifest, which is readable - but opening it would fail. Telling the user that
      * before they tap is the whole point of carrying the flag this far.
      */
-    val locked: Boolean = false
+    val locked: Boolean = false,
+    /**
+     * The folder this file belongs to, as recorded in its manifest by whichever client uploaded it.
+     * Empty means the drive root.
+     *
+     * Read-only on purpose: it comes from the channel, so a group created or renamed on another
+     * device shows up here without this build having to keep an index of its own.
+     */
+    val folderPath: String = "",
+    val folderId: String? = null
 ) {
     /**
      * Whether asking Telegram for a preview is worth a round trip.
@@ -1885,6 +2016,26 @@ data class FilePageSnapshot(
     val files: List<FileSnapshot>,
     /** 0 means the drive has been read to the end. */
     val nextFromMessageId: Long
+)
+
+/**
+ * One group in a drive, as the file list shows it.
+ *
+ * [directFileCount] counts only the files whose manifest names this exact path, so a parent shows
+ * its own files rather than everything beneath it - otherwise the number next to "Photos" would be
+ * the total of every subfolder and would not match what opening it lists.
+ *
+ * [pinned] marks a group that exists only because it was created on this device. It is the one kind
+ * of group with no files to describe it, and deleting it is the only way to remove it.
+ */
+data class GroupSnapshot(
+    val chatId: Long,
+    val path: String,
+    val displayName: String,
+    /** Zero for a top-level group; used to indent nested paths in the list. */
+    val depth: Int,
+    val directFileCount: Int,
+    val pinned: Boolean = false
 )
 
 /**
@@ -2018,6 +2169,7 @@ private fun IosDriveCache.CachedFile.toSnapshot(chatId: Long) = FileSnapshot(
     // "locked" would stay wrong after the user restores their backup. The shell re-derives it from
     // the caption on the network answer that always follows a cache hit.
     locked = false,
+    folderPath = folderPath,
 )
 
 /**
@@ -2026,7 +2178,7 @@ private fun IosDriveCache.CachedFile.toSnapshot(chatId: Long) = FileSnapshot(
  * The flag is passed in rather than derived from the caption here because the decision belongs to
  * the facade, which owns the codec: this is a top-level function, so it can only be told.
  */
-private fun RemoteDocument.toCached(encrypted: Boolean) = IosDriveCache.CachedFile(
+private fun RemoteDocument.toCached(encrypted: Boolean, folderPath: String) = IosDriveCache.CachedFile(
     messageId = messageId,
     remoteFileId = remoteFileId,
     fileName = fileName,
@@ -2036,6 +2188,9 @@ private fun RemoteDocument.toCached(encrypted: Boolean) = IosDriveCache.CachedFi
     dateSeconds = dateSeconds,
     mediaKind = mediaKind.name,
     encrypted = encrypted,
+    // Passed in for the same reason as `encrypted`: this is a top-level function, so only the
+    // facade - which owns the codec - can read the caption.
+    folderPath = folderPath,
 )
 
 private fun DriveSnapshot.toCached(countedAtSeconds: Long) = IosDriveCache.CachedDrive(

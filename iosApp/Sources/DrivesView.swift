@@ -86,6 +86,43 @@ struct DrivesView: View {
     }
 }
 
+/// One row in the group list.
+///
+/// Written as its own type rather than inlined so the selected/unselected styling and the indent
+/// are described once: three call sites draw this row and they must look identical.
+private struct GroupRow: View {
+    let name: String
+    let path: String?
+    let count: Int
+    var depth: Int = 0
+    let selected: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            HStack(spacing: 8) {
+                // Indented by depth so a nested path reads as nested. The padding is capped at
+                // three levels: beyond that the name would be pushed off a phone's width.
+                Image(systemName: path == nil ? "tray.full" : "folder")
+                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                    .padding(.leading, CGFloat(min(depth, 3)) * 12)
+                Text(name)
+                    .foregroundStyle(.primary)
+                Spacer()
+                Text("\(count)")
+                    .foregroundStyle(.secondary)
+                    .font(.footnote)
+                if selected {
+                    Image(systemName: "checkmark")
+                        .foregroundStyle(Color.accentColor)
+                        .font(.footnote.weight(.semibold))
+                }
+            }
+        }
+        .buttonStyle(.plain)
+    }
+}
+
 struct FilesView: View {
     let drive: DriveSnapshot
     @EnvironmentObject private var model: AppModel
@@ -97,6 +134,39 @@ struct FilesView: View {
     @State private var pickedItem: PhotosPickerItem?
     @State private var confirmDelete: [FileSnapshot] = []
     @State private var showingConfirmDelete = false
+    /// Nil means "every file in the drive", which is how the first screen opens. A selected group
+    /// filters the list instead of navigating, so the drive's other files stay one tap away.
+    @State private var selectedGroup: String?
+    @State private var showingNewGroup = false
+    @State private var newGroupName = ""
+    @State private var renameTarget: GroupSnapshot?
+    @State private var renameText = ""
+
+    /// Groups for this drive, rebuilt by the model whenever its files change.
+    private var groups: [GroupSnapshot] { model.groups(for: drive.chatId) }
+
+    /// The display name of the selected group, falling back to its path.
+    ///
+    /// A group renamed here shows the local name in the empty-state text too, so the sentence the
+    /// user reads matches the row they tapped.
+    private var selectedGroupName: String {
+        guard let selected = selectedGroup else { return "" }
+        // `first(where:)`, not `first`: the selection can outlive the group it names - a refresh
+        // that drops the last file of a pinned group removes the row, and a crash here would be
+        // the empty state of a screen the user is looking at.
+        return groups.first(where: { $0.path == selected })?.displayName ?? selected
+    }
+
+    /// The files under the current selection.
+    ///
+    /// A group shows its own files and those of its subfolders: "Photos" selected must not hide
+    /// "Photos/2024", or the tree would look like it had lost content two levels down.
+    private var visibleFiles: [FileSnapshot] {
+        guard let selected = selectedGroup else { return files }
+        return files.filter { file in
+            file.folderPath == selected || file.folderPath.hasPrefix(selected + "/")
+        }
+    }
 
     /// The list lives in the model, not here. An upload inserts its own row into
     /// `model.filesByChat`, and a view-owned array would never hear about it.
@@ -117,8 +187,58 @@ struct FilesView: View {
                         }
                     }
                 }
+                if !groups.isEmpty {
+                    Section {
+                        // "全部" first, then the tree. Selecting a row filters rather than pushes:
+                        // the whole drive is already loaded, so a second screen would only add a
+                        // back button and a reload for the same rows.
+                        GroupRow(name: "全部文件", path: nil,
+                                 count: files.count,
+                                 selected: selectedGroup == nil) {
+                            selectedGroup = nil
+                        }
+                        ForEach(groups, id: \.path) { group in
+                            GroupRow(name: group.displayName,
+                                     path: group.path,
+                                     // Kotlin Int arrives as Int32; the row draws Int.
+                                     count: Int(group.directFileCount),
+                                     depth: Int(group.depth),
+                                     selected: selectedGroup == group.path) {
+                                selectedGroup = group.path
+                            }
+                            .contextMenu {
+                                Button {
+                                    renameTarget = group
+                                    renameText = group.displayName
+                                } label: {
+                                    Label("重命名", systemImage: "pencil")
+                                }
+                                Button(role: .destructive) {
+                                    model.deleteGroup(chatId: drive.chatId, path: group.path) { message in
+                                        if let message { model.lastError = message }
+                                        if selectedGroup == group.path { selectedGroup = nil }
+                                    }
+                                } label: {
+                                    Label("删除分组", systemImage: "trash")
+                                }
+                            }
+                        }
+                    } header: {
+                        HStack {
+                            Text("分组")
+                            Spacer()
+                            Button {
+                                newGroupName = ""
+                                showingNewGroup = true
+                            } label: {
+                                Image(systemName: "folder.badge.plus")
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
                 Section {
-                    ForEach(files, id: \.messageId) { file in
+                    ForEach(visibleFiles, id: \.messageId) { file in
                         FileRow(file: file)
                             .id(file.messageId)
                             .contextMenu {
@@ -166,21 +286,34 @@ struct FilesView: View {
                 // Two entry points on purpose. A single `fileImporter` can only ever open the
                 // Files browser: photo-library items are not files, so the album was unreachable
                 // no matter what content types were allowed.
+                //
+                // The menu itself stays enabled while an upload runs: creating a group uploads
+                // nothing, and the group list's own button lives in a header that is hidden until
+                // the first group exists - so disabling the whole menu would leave a fresh drive
+                // with no way to create one.
                 Menu {
                     Button {
                         pickingPhoto = true
                     } label: {
                         Label("照片或视频", systemImage: "photo.on.rectangle")
                     }
+                    .disabled(model.uploadInProgress)
                     Button {
                         showingImporter = true
                     } label: {
                         Label("从“文件”中选择", systemImage: "folder")
                     }
+                    .disabled(model.uploadInProgress)
+                    Divider()
+                    Button {
+                        newGroupName = ""
+                        showingNewGroup = true
+                    } label: {
+                        Label("新建分组", systemImage: "folder.badge.plus")
+                    }
                 } label: {
                     Image(systemName: "plus")
                 }
-                .disabled(model.uploadInProgress)
             }
         }
         .photosPicker(
@@ -192,7 +325,7 @@ struct FilesView: View {
         .onChange(of: pickedItem) { item in
             guard let item else { return }
             pickedItem = nil
-            model.upload(picked: item, to: drive) { _ in }
+            model.upload(picked: item, to: drive, folderPath: selectedGroup ?? "") { _ in }
         }
         .fileImporter(
             isPresented: $showingImporter,
@@ -204,7 +337,7 @@ struct FilesView: View {
             guard case .success(let urls) = result, let url = urls.first else { return }
             let gotAccess = url.startAccessingSecurityScopedResource()
             defer { if gotAccess { url.stopAccessingSecurityScopedResource() } }
-            model.upload(url, to: drive) { _ in }
+            model.upload(url, to: drive, folderPath: selectedGroup ?? "") { _ in }
         }
         .refreshable { reload() }
         .task {
@@ -216,12 +349,48 @@ struct FilesView: View {
             reload()
         }
         .overlay {
-            if files.isEmpty && uploads.isEmpty && !loading {
+            if visibleFiles.isEmpty && uploads.isEmpty && !loading {
                 ContentUnavailableViewCompat(
-                    title: "驱动器是空的",
-                    message: "在 Telegram 里往这个频道发送的文件也会显示在这里。"
+                    title: selectedGroup == nil ? "驱动器是空的" : "这个分组是空的",
+                    message: selectedGroup == nil
+                        ? "在 Telegram 里往这个频道发送的文件也会显示在这里。"
+                        : "上传文件到“\(selectedGroupName)”，或回到“全部文件”查看已有的文件。"
                 )
             }
+        }
+        .alert("新建分组", isPresented: $showingNewGroup) {
+            TextField("分组名称", text: $newGroupName)
+            Button("创建") {
+                let wanted = newGroupName.trimmingCharacters(in: .whitespacesAndNewlines)
+                model.createGroup(chatId: drive.chatId, path: wanted) { message in
+                    if let message {
+                        model.lastError = message
+                        return
+                    }
+                    // Follow the path the facade actually stored, which is the normalised one:
+                    // Kotlin collapses doubled and trailing separators, so selecting the raw text
+                    // would filter the list to nothing and look like the files had vanished.
+                    if let stored = Self.normaliseGroupPath(wanted) { selectedGroup = stored }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("用 / 分隔可以建子分组，例如“照片/2024”。分组保存在文件的描述里，其他端也能看到。")
+        }
+        .alert("重命名分组", isPresented: Binding(
+            get: { renameTarget != nil },
+            set: { if !$0 { renameTarget = nil } }
+        )) {
+            TextField("分组名称", text: $renameText)
+            Button("保存") {
+                guard let target = renameTarget else { return }
+                model.renameGroup(chatId: drive.chatId, path: target.path, name: renameText) { message in
+                    if let message { model.lastError = message }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("名称只在本机生效：改写频道里的每一条消息会让文件重新排序，所以其他设备仍显示原来的名称。")
         }
         .confirmationDialog(
             deleteTitle,
@@ -246,9 +415,26 @@ struct FilesView: View {
         return "删除 \(confirmDelete.count) 个文件？"
     }
 
+    /// The same collapsing `IosFileGroups.normalise` does, so the view can name the group it just
+    /// created without asking Kotlin for it again.
+    ///
+    /// Mirrored rather than round-tripped on purpose: the create call is already asynchronous, and
+    /// reading back through the model would race the `refreshGroups` that follows it.
+    private static func normaliseGroupPath(_ raw: String) -> String? {
+        let segments = raw
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .split(separator: "/", omittingEmptySubsequences: true)
+            .map(String.init)
+            .filter { $0 != "." && $0 != ".." }
+        return segments.isEmpty ? nil : segments.joined(separator: "/")
+    }
+
     private func reload() {
         nextFrom = 0
         loadMore()
+        // Groups are derived from the rows this drive has, so asking the model to rebuild them
+        // alongside the fetch is what makes a group created on another device appear immediately.
+        model.refreshGroups(chatId: drive.chatId)
     }
 
     private func loadMore() {

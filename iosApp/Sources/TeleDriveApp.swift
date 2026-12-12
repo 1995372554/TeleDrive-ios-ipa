@@ -42,6 +42,14 @@ final class AppModel: ObservableObject {
     /// the facade when an upload lands - neither is possible with state the view owns. This is
     /// also what makes the cached page appear the instant a drive is opened.
     @Published var filesByChat: [Int64: [FileSnapshot]] = [:]
+
+    /// Groups per drive, recomputed from the files the list already holds.
+    ///
+    /// Derived rather than fetched: every manifest carries its `folderPath`, so the groups are a
+    /// projection of [filesByChat] and cannot disagree with the rows beneath them. That also means
+    /// they cost nothing to refresh after an upload or a rename - just a local reconstruction.
+    @Published var groupsByChat: [Int64: [GroupSnapshot]] = [:]
+
     /// Next page cursor per drive, -1 meaning "no more pages".
     ///
     /// The facade reports the cursor through its own result callback, but the view cannot hold a
@@ -265,6 +273,12 @@ final class AppModel: ObservableObject {
         filesByChat[chatId] ?? []
     }
 
+    /// Groups for one drive. Empty until the first page has arrived, which is correct: the groups
+    /// are read out of the files, so there is nothing to show before there are files to read.
+    func groups(for chatId: Int64) -> [GroupSnapshot] {
+        groupsByChat[chatId] ?? []
+    }
+
     /// Telegram's own preview for a file. Returns nil for anything without one.
     ///
     /// Kotlin hands back base64 text, not bytes: a `KotlinByteArray` cannot be read from Swift
@@ -352,13 +366,14 @@ final class AppModel: ObservableObject {
     /// The MIME type is worked out here rather than in Kotlin: only this side sees the UTType,
     /// and Telegram stores photos, videos and documents in separate buckets. Sending a picture as
     /// `application/octet-stream` is what made it arrive as an attachment with no preview.
-    func upload(_ sourceURL: URL, to drive: DriveSnapshot, done: @escaping (String?) -> Void) {
+    func upload(_ sourceURL: URL, to drive: DriveSnapshot, folderPath: String = "", done: @escaping (String?) -> Void) {
         let mime = UTType(filenameExtension: sourceURL.pathExtension)?.preferredMIMEType
             ?? "application/octet-stream"
         copyAndUpload(sourceURL: sourceURL,
                       fileName: sourceURL.lastPathComponent,
                       mimeType: mime,
                       to: drive,
+                      folderPath: folderPath,
                       done: done)
     }
 
@@ -367,7 +382,7 @@ final class AppModel: ObservableObject {
     /// Photos and videos live in the library and are not files on disk, which is why a
     /// `fileImporter` cannot see them at all - it opens the Files browser and nothing else. The
     /// picker hands over the bytes instead, and the item's own UTType decides the media kind.
-    func upload(picked item: PhotosPickerItem, to drive: DriveSnapshot, done: @escaping (String?) -> Void) {
+    func upload(picked item: PhotosPickerItem, to drive: DriveSnapshot, folderPath: String = "", done: @escaping (String?) -> Void) {
         Task { @MainActor in
             do {
                 guard let data = try await item.loadTransferable(type: Data.self) else {
@@ -408,6 +423,7 @@ final class AppModel: ObservableObject {
                            height: size.height,
                            duration: size.duration,
                            to: drive,
+                           folderPath: folderPath,
                            done: done)
             } catch {
                 done(error.localizedDescription)
@@ -447,6 +463,7 @@ final class AppModel: ObservableObject {
                                fileName: String,
                                mimeType: String,
                                to drive: DriveSnapshot,
+                               folderPath: String,
                                done: @escaping (String?) -> Void) {
         let copyURL = FileManager.default.temporaryDirectory
             .appendingPathComponent(fileName)
@@ -464,7 +481,42 @@ final class AppModel: ObservableObject {
                    height: 0,
                    duration: 0,
                    to: drive,
+                   folderPath: folderPath,
                    done: done)
+    }
+
+    // MARK: - Groups
+
+    /// Rebuilds one drive's groups from the files already in memory.
+    ///
+    /// Cheap by design - no network, no disk beyond one small file - so it can run on every
+    /// files-changed notification without the list stuttering.
+    func refreshGroups(chatId: Int64) {
+        groupsByChat[chatId] = facade?.groups(chatId: chatId) ?? []
+    }
+
+    func createGroup(chatId: Int64, path: String, done: @escaping (String?) -> Void) {
+        facade?.createGroup(chatId: chatId, path: path, onResult: { [weak self] message in
+            if let message { self?.lastError = message }
+            self?.refreshGroups(chatId: chatId)
+            done(message)
+        })
+    }
+
+    func renameGroup(chatId: Int64, path: String, name: String, done: @escaping (String?) -> Void) {
+        facade?.renameGroup(chatId: chatId, path: path, name: name, onResult: { [weak self] message in
+            if let message { self?.lastError = message }
+            self?.refreshGroups(chatId: chatId)
+            done(message)
+        })
+    }
+
+    func deleteGroup(chatId: Int64, path: String, done: @escaping (String?) -> Void) {
+        facade?.deleteGroup(chatId: chatId, path: path, onResult: { [weak self] message in
+            if let message { self?.lastError = message }
+            self?.refreshGroups(chatId: chatId)
+            done(message)
+        })
     }
 
     /// Single upload path. Both entry points end here, so the progress row, the error surface and
@@ -481,6 +533,7 @@ final class AppModel: ObservableObject {
                             height: Int32,
                             duration: Int32,
                             to drive: DriveSnapshot,
+                            folderPath: String,
                             done: @escaping (String?) -> Void) {
         // Unique per transfer, not per file: sending the same asset twice is legitimate and the
         // two rows must stay distinguishable while both are in flight.
@@ -497,6 +550,7 @@ final class AppModel: ObservableObject {
             height: height,
             durationSeconds: duration,
             chatId: drive.chatId,
+            folderPath: folderPath,
             onResult: { [weak self] message in
                 if let message {
                     self?.lastError = message
@@ -644,7 +698,13 @@ final class AppModel: ObservableObject {
         }
 
         func onFilesChanged(chatId: Int64, files: [FileSnapshot]) {
-            Task { @MainActor in model?.filesByChat[chatId] = files }
+            Task { @MainActor in
+                model?.filesByChat[chatId] = files
+                // Rebuilt here, not in the view: the groups are a projection of these rows, so
+                // whatever changes the rows must refresh them in the same step. A view-side
+                // `onChange` would fire once per batch and could draw a group before its files.
+                model?.refreshGroups(chatId: chatId)
+            }
         }
     }
 }
