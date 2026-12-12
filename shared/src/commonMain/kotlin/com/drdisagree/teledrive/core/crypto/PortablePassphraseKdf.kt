@@ -21,7 +21,7 @@ class PortablePassphraseKdf(private val randomBytes: (Int) -> ByteArray) {
 
     fun deriveKey(passphrase: CharArray, salt: ByteArray, iterations: Int = ITERATIONS): ByteArray {
         require(iterations > 0) { "iterations must be positive" }
-        val utf8 = String(passphrase).encodeToByteArray()
+        val utf8 = passphrase.concatToString().encodeToByteArray()
         return Sha256.pbkdf2(utf8, salt, iterations, KEY_BYTES)
     }
 
