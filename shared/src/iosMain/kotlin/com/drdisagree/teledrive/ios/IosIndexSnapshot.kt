@@ -320,7 +320,7 @@ internal class IosIndexSnapshot(
 
         private fun read(): Payload {
             cached?.let { return it }
-            val bytes = readBytes(path()) ?: Payload().also { cached = it }
+            val bytes = readBytes(path()) ?: return Payload().also { cached = it }
             val parsed = runCatching { json.decodeFromString<Payload>(bytes.decodeToString()) }
                 .getOrElse {
                     SafeLog.w(TAG, "index pointers unreadable; forgetting them")
