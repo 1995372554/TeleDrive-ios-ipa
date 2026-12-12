@@ -2,6 +2,8 @@ package com.drdisagree.teledrive.ios
 
 import com.drdisagree.teledrive.core.common.SafeLog
 import com.drdisagree.teledrive.core.files.IosStorageDirectories
+import com.drdisagree.teledrive.core.telegram.TelegramProxy
+import com.drdisagree.teledrive.core.telegram.TelegramProxyType
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
 import kotlin.concurrent.Volatile
@@ -41,6 +43,15 @@ internal class IosSettings(private val directories: IosStorageDirectories) {
          * JVM-shaped paths still ask for it.
          */
         val storageChatId: Long = 0L,
+        /**
+         * The proxy the app should dial through, or all-empty when none is saved.
+         *
+         * Held here rather than in TDLib for the same reason the JVM build keeps its proxies in the
+         * app database: resetting the account wipes TDLib's storage, and a proxy that lived only
+         * there would vanish exactly when the user needs it to get back in. A nested object with a
+         * default keeps an older `settings.json` readable, so the version does not move.
+         */
+        val proxy: ProxyPayload = ProxyPayload(),
     )
 
     private val json = Json {
@@ -78,6 +89,17 @@ internal class IosSettings(private val directories: IosStorageDirectories) {
 
     fun setStorageChatId(chatId: Long) = write(read().copy(storageChatId = chatId))
 
+    /** The saved proxy, or null when none has been entered. */
+    fun proxy(): ProxyPayload? = read().proxy.takeIf { it.port != 0 && it.host.isNotEmpty() }
+
+    fun proxyEnabled(): Boolean = read().proxy.enabled
+
+    fun setProxy(proxy: ProxyPayload) = write(read().copy(proxy = proxy))
+
+    fun setProxyEnabled(enabled: Boolean) = write(read().copy(proxy = read().proxy.copy(enabled = enabled)))
+
+    fun clearProxy() = write(read().copy(proxy = ProxyPayload()))
+
     private fun read(): Payload {
         cached?.let { return it }
         val bytes = readBytes(path()) ?: return Payload().also { cached = it }
@@ -112,5 +134,72 @@ internal class IosSettings(private val directories: IosStorageDirectories) {
          * switch is absorbable: an old file simply carries a key nothing reads.
          */
         const val VERSION: Int = 1
+    }
+}
+
+/**
+ * A saved proxy route.
+ *
+ * The variant is stored as a lowercase string rather than the enum: an enum round-trips through
+ * JSON as an ordinal, so a build that ever reordered [TelegramProxyType] would silently read a
+ * SOCKS5 entry back as MTPROTO and dial the wrong protocol. A name survives reordering.
+ *
+ * Every field defaults to "unset", which is also what makes this a safe `settings.json` addition:
+ * an older file simply has no `proxy` key and decodes to the empty value.
+ */
+@Serializable
+data class ProxyPayload(
+    val type: String = TYPE_NONE,
+    val host: String = "",
+    val port: Int = 0,
+    val username: String = "",
+    val password: String = "",
+    val secret: String = "",
+    /** Whether the app should dial through this route; separate from having entered one. */
+    val enabled: Boolean = false,
+) {
+
+    /** True when this carries enough to build a route at all. */
+    val isConfigured: Boolean get() = host.isNotEmpty() && port in 1..65535 && type != TYPE_NONE
+
+    /** The route as the Telegram layer wants it, or null when this is not usable. */
+    fun toProxy(): TelegramProxy? {
+        if (!isConfigured) return null
+        val kind = when (type) {
+            TYPE_SOCKS5 -> TelegramProxyType.SOCKS5
+            TYPE_HTTP -> TelegramProxyType.HTTP
+            TYPE_MTPROTO -> TelegramProxyType.MTPROTO
+            else -> return null
+        }
+        return TelegramProxy(
+            type = kind,
+            host = host,
+            port = port,
+            username = username.takeIf { it.isNotBlank() },
+            password = password.takeIf { it.isNotBlank() },
+            secret = secret.takeIf { it.isNotBlank() },
+        )
+    }
+
+    companion object {
+        const val TYPE_NONE = ""
+        const val TYPE_SOCKS5 = "socks5"
+        const val TYPE_HTTP = "http"
+        const val TYPE_MTPROTO = "mtproto"
+
+        /** Turns a live route back into the storable form, keeping the on/off flag. */
+        fun from(proxy: TelegramProxy, enabled: Boolean): ProxyPayload = ProxyPayload(
+            type = when (proxy.type) {
+                TelegramProxyType.SOCKS5 -> TYPE_SOCKS5
+                TelegramProxyType.HTTP -> TYPE_HTTP
+                TelegramProxyType.MTPROTO -> TYPE_MTPROTO
+            },
+            host = proxy.host,
+            port = proxy.port,
+            username = proxy.username.orEmpty(),
+            password = proxy.password.orEmpty(),
+            secret = proxy.secret.orEmpty(),
+            enabled = enabled,
+        )
     }
 }

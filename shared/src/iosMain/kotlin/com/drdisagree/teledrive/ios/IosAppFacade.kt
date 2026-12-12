@@ -17,6 +17,8 @@ import com.drdisagree.teledrive.core.telegram.TelegramConnectionState
 import com.drdisagree.teledrive.core.telegram.TelegramCredentials
 import com.drdisagree.teledrive.core.telegram.TelegramDownloadEvent
 import com.drdisagree.teledrive.core.telegram.TelegramMediaKind
+import com.drdisagree.teledrive.core.telegram.TelegramProxy
+import com.drdisagree.teledrive.core.telegram.ProxyLink
 import com.drdisagree.teledrive.core.telegram.TelegramUploadEvent
 import com.drdisagree.teledrive.core.telegram.TelegramUser
 import com.drdisagree.teledrive.core.telegram.tdjson.CInteropTdJsonTransport
@@ -358,9 +360,13 @@ class IosAppFacade(
         val stored = loadStoredCredentials()
         if (stored == null) {
             SafeLog.d(TAG, "start: no stored credentials yet")
+            scope.launch { applyStoredProxyOnLaunch() }
             return
         }
         scope.launch {
+            // Ahead of the sign-in replay, so the very first request already travels the saved
+            // route instead of failing once over a direct connection and then working.
+            applyStoredProxyOnLaunch()
             runCatching { client.start(stored) }
                 .onFailure { SafeLog.e(TAG, "start: replaying credentials failed", it) }
         }
@@ -985,6 +991,166 @@ class IosAppFacade(
         }
         val path = localPath ?: return null
         return readBytes(path)
+    }
+
+    // ---- proxy ----------------------------------------------------------------------------
+
+    /**
+     * The proxy screen's current state.
+     *
+     * [configured] is separate from [enabled] because the two answer different questions: a saved
+     * route the user has switched off is still worth showing and editing, while an empty one has
+     * nothing to edit. Collapsing them would make the screen look identical whether the user had
+     * never entered a route or had deliberately disabled one.
+     */
+    fun proxySnapshot(): ProxySnapshot {
+        val stored = settings.proxy()
+        return ProxySnapshot(
+            configured = stored != null,
+            enabled = stored?.enabled ?: false,
+            type = stored?.type.orEmpty(),
+            host = stored?.host.orEmpty(),
+            port = stored?.port ?: 0,
+            username = stored?.username.orEmpty(),
+            hasPassword = !stored?.password.isNullOrBlank(),
+            hasSecret = !stored?.secret.isNullOrBlank(),
+        )
+    }
+
+    /**
+     * Saves a route and applies it immediately.
+     *
+     * The credentials are nullable on purpose, and the three states each mean something different:
+     * `null` keeps whatever is stored, `""` clears it, and any other value replaces it. Without that
+     * distinction the form would have to resend the stored password to avoid erasing it - which
+     * means holding it in plaintext in a SwiftUI `@State` - or wipe it every time the user edited
+     * only the host.
+     *
+     * Applying is part of saving, not a separate step the shell could forget: a route that is
+     * stored but never handed to TDLib is the state where the app looks configured and still fails
+     * to connect, which is the hardest kind of bug to explain to a user.
+     */
+    fun saveProxy(
+        type: String,
+        host: String,
+        port: Int,
+        username: String,
+        password: String?,
+        secret: String?,
+        onResult: (String?) -> Unit
+    ) {
+        val trimmedHost = host.trim()
+        if (trimmedHost.isEmpty()) {
+            deliver { onResult("Enter the proxy server address.") }
+            return
+        }
+        if (port !in ProxyLink.MIN_PORT..ProxyLink.MAX_PORT) {
+            deliver { onResult("The port must be between 1 and 65535.") }
+            return
+        }
+        // Only credentials that belong to the same route are carried over; switching a SOCKS5 entry
+        // to MTPROTO must not quietly keep a password the new type cannot use.
+        val stored = settings.proxy()
+        val sameRoute = stored != null && stored.host == trimmedHost &&
+            stored.port == port && stored.type == type
+        val effectivePassword = password ?: stored?.password?.takeIf { sameRoute }.orEmpty()
+        val effectiveSecret = secret ?: stored?.secret?.takeIf { sameRoute }.orEmpty()
+
+        val payload = ProxyPayload(
+            type = type,
+            host = trimmedHost,
+            port = port,
+            username = username.trim(),
+            password = effectivePassword,
+            secret = effectiveSecret,
+            enabled = true,
+        )
+        if (payload.toProxy() == null) {
+            deliver { onResult("That is not a proxy type TeleDrive can dial.") }
+            return
+        }
+        scope.launch {
+            settings.setProxy(payload)
+            val failure = applyProxyAndReport()
+            deliver { onResult(failure) }
+        }
+    }
+
+    /**
+     * Turns the saved route on or off.
+     *
+     * Disabling calls `disableProxy` rather than deleting the entry, so the host and credentials
+     * survive a temporary switch-off - the same reason the JVM build keeps saved proxies.
+     */
+    fun setProxyEnabled(enabled: Boolean, onResult: (String?) -> Unit) {
+        if (enabled && settings.proxy() == null) {
+            deliver { onResult("Save a proxy before turning it on.") }
+            return
+        }
+        scope.launch {
+            settings.setProxyEnabled(enabled)
+            val failure = applyProxyAndReport()
+            deliver { onResult(failure) }
+        }
+    }
+
+    /** Forgets the saved route and goes back to a direct connection. */
+    fun clearProxy(onResult: (String?) -> Unit) {
+        scope.launch {
+            settings.clearProxy()
+            val failure = runCatching {
+                client.applyProxy(null)
+                client.reconnect()
+            }.exceptionOrNull()?.let { it.message ?: it::class.simpleName }
+            deliver { onResult(failure) }
+        }
+    }
+
+    /**
+     * Reads a `tg://proxy?...`, `t.me/proxy?...`, `tg://socks?...` or `t.me/socks?...` link.
+     *
+     * Parsed here rather than in Swift so the two clients accept exactly the same links: the JVM
+     * build reuses this same [ProxyLink] parser, and a second implementation would drift the moment
+     * Telegram adds a parameter.
+     *
+     * Returns the entered values only - nothing is saved. Filling the form and saving it are
+     * separate steps because a link may point at a host the user wants to edit before dialling.
+     */
+    fun parseProxyLink(link: String): ProxyPayload? =
+        ProxyLink.parse(link)?.let { ProxyPayload.from(it, enabled = true) }
+
+    /**
+     * Hands the saved route to TDLib and forces a fresh dial.
+     *
+     * [TdJsonTelegramClient.reconnect] is the drop-network-and-restore dance TDLib needs; a proxy
+     * change does not take effect on its own while sockets are already open. Failure is reported
+     * rather than thrown because the route is already saved: the user can keep the entry even when
+     * the network is down, and retrying later is the normal path, not an error state.
+     */
+    private suspend fun applyProxyAndReport(): String? = runCatching {
+        client.applyProxy(savedProxyForDial())
+        client.reconnect()
+        null
+    }.getOrElse { it.message ?: it::class.simpleName }
+
+    /** The route to dial: null unless it is both configured and switched on. */
+    private fun savedProxyForDial(): TelegramProxy? {
+        val stored = settings.proxy() ?: return null
+        if (!stored.enabled) return null
+        return stored.toProxy()
+    }
+
+    /**
+     * Restores the saved route on launch.
+     *
+     * Done before the first network attempt so a user behind a firewall is not made to wait out a
+     * direct-connection failure and then sign in again; the route is already on disk and needs no
+     * interaction to apply.
+     */
+    private suspend fun applyStoredProxyOnLaunch() {
+        val target = savedProxyForDial() ?: return
+        runCatching { client.applyProxy(target) }
+            .onFailure { SafeLog.w(TAG, "could not apply the saved proxy", it) }
     }
 
     // ---- files ----------------------------------------------------------------------------
@@ -2109,6 +2275,24 @@ data class KeyBackupEntry(
     val sizeBytes: Long,
     val dateSeconds: Int,
     val hint: String
+)
+
+/**
+ * The proxy screen's state.
+ *
+ * [hasPassword] and [hasSecret] are flags rather than the credentials themselves: the shell only
+ * needs to render "already set", and passing a stored password back through Swift would put it in
+ * a SwiftUI `@State` for no benefit. Editing a field the user leaves alone keeps the stored value.
+ */
+data class ProxySnapshot(
+    val configured: Boolean,
+    val enabled: Boolean,
+    val type: String,
+    val host: String,
+    val port: Int,
+    val username: String,
+    val hasPassword: Boolean,
+    val hasSecret: Boolean
 )
 
 data class DownloadSnapshot(

@@ -8,6 +8,7 @@ struct DrivesView: View {
     @State private var creating = false
     @State private var name = ""
     @State private var showingSettings = false
+    @State private var showingProxy = false
     /// The drive being renamed, held as an id so the alert can be dismissed without clearing it.
     @State private var renameTarget: DriveSnapshot?
     @State private var renameText = ""
@@ -80,6 +81,16 @@ struct DrivesView: View {
             }
             ToolbarItem(placement: .navigationBarTrailing) {
                 Button {
+                    model.reloadProxy()
+                    showingProxy = true
+                } label: {
+                    // `network` rather than `globe`: this is a route to the network, not the
+                    // network itself, and the two icons read as the same thing at a glance.
+                    Image(systemName: "network")
+                }
+            }
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button {
                     name = ""
                     creating = true
                 } label: {
@@ -89,6 +100,9 @@ struct DrivesView: View {
         }
         .sheet(isPresented: $showingSettings) {
             EncryptionSettingsView()
+        }
+        .sheet(isPresented: $showingProxy) {
+            ProxySettingsView()
         }
         .alert("新建驱动器", isPresented: $creating) {
             TextField("名称", text: $name)
@@ -151,30 +165,54 @@ private struct GroupRow: View {
     let count: Int
     var depth: Int = 0
     let selected: Bool
+    /// Whether this group has subfolders, and so whether a fold control is drawn at all.
+    var collapsible: Bool = false
+    var collapsed: Bool = false
+    /// Nil for the "all files" row, which has nothing to fold.
+    var toggleFold: (() -> Void)? = nil
     let action: () -> Void
 
     var body: some View {
-        Button(action: action) {
-            HStack(spacing: 8) {
-                // Indented by depth so a nested path reads as nested. The padding is capped at
-                // three levels: beyond that the name would be pushed off a phone's width.
-                Image(systemName: path == nil ? "tray.full" : "folder")
-                    .foregroundStyle(selected ? Color.accentColor : Color.secondary)
-                    .padding(.leading, CGFloat(min(depth, 3)) * 12)
-                Text(name)
-                    .foregroundStyle(.primary)
-                Spacer()
-                Text("\(count)")
-                    .foregroundStyle(.secondary)
-                    .font(.footnote)
-                if selected {
-                    Image(systemName: "checkmark")
-                        .foregroundStyle(Color.accentColor)
+        HStack(spacing: 8) {
+            // Chevron and folder icon are separate so the tap targets do not overlap: the chevron
+            // folds, the rest of the row selects. Putting both on one button would make folding the
+            // only thing a tap could ever do.
+            if let toggleFold, collapsible {
+                Button(action: toggleFold) {
+                    Image(systemName: collapsed ? "chevron.right" : "chevron.down")
                         .font(.footnote.weight(.semibold))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 20, alignment: .center)
+                        .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+            } else if collapsible {
+                // Space reserved so names line up whether or not a row has subfolders.
+                Color.clear.frame(width: 20, height: 1)
             }
+            Button(action: action) {
+                HStack(spacing: 8) {
+                    // Indented by depth so a nested path reads as nested. The padding is capped at
+                    // three levels: beyond that the name would be pushed off a phone's width.
+                    Image(systemName: path == nil ? "tray.full" : "folder")
+                        .foregroundStyle(selected ? Color.accentColor : Color.secondary)
+                        .padding(.leading, CGFloat(min(depth, 3)) * 12)
+                    Text(name)
+                        .foregroundStyle(.primary)
+                    Spacer()
+                    Text("\(count)")
+                        .foregroundStyle(.secondary)
+                        .font(.footnote)
+                    if selected {
+                        Image(systemName: "checkmark")
+                            .foregroundStyle(Color.accentColor)
+                            .font(.footnote.weight(.semibold))
+                    }
+                }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
         }
-        .buttonStyle(.plain)
     }
 }
 
@@ -197,8 +235,36 @@ struct FilesView: View {
     @State private var renameTarget: GroupSnapshot?
     @State private var renameText = ""
 
+    /// Paths whose subfolders are hidden.
+    ///
+    /// Kept here rather than in the model because it is pure presentation: nothing outside this
+    /// screen reads it, it never has to survive the view being rebuilt by an upload, and writing it
+    /// to the settings file would make a preference out of what is really just "I scrolled past this
+    /// once". Collapsed rather than expanded, because a deep tree arrives mostly open and the state
+    /// that needs remembering is the branch the user closed.
+    @State private var collapsedGroups: Set<String> = []
+
     /// Groups for this drive, rebuilt by the model whenever its files change.
     private var groups: [GroupSnapshot] { model.groups(for: drive.chatId) }
+
+    /// The groups that are actually drawn, with anything under a collapsed parent removed.
+    ///
+    /// Filtered by prefix rather than by walking the tree: a nested path's every ancestor is itself
+    /// a prefix of its path, so one pass over the list is enough and cannot disagree with the
+    /// indentation, which is derived from the same `depth`.
+    private var visibleGroups: [GroupSnapshot] {
+        guard !collapsedGroups.isEmpty else { return groups }
+        return groups.filter { group in
+            !collapsedGroups.contains(where: { group.path.hasPrefix($0 + "/") })
+        }
+    }
+
+    /// True when some group sits beneath [path].
+    ///
+    /// Drives the chevron: showing one on a leaf would promise a fold that does nothing.
+    private func hasChildren(_ path: String) -> Bool {
+        groups.contains { $0.path.hasPrefix(path + "/") }
+    }
 
     /// The display name of the selected group, falling back to its path.
     ///
@@ -252,13 +318,25 @@ struct FilesView: View {
                                  selected: selectedGroup == nil) {
                             selectedGroup = nil
                         }
-                        ForEach(groups, id: \.path) { group in
+                        ForEach(visibleGroups, id: \.path) { group in
                             GroupRow(name: group.displayName,
                                      path: group.path,
                                      // Kotlin Int arrives as Int32; the row draws Int.
                                      count: Int(group.directFileCount),
                                      depth: Int(group.depth),
-                                     selected: selectedGroup == group.path) {
+                                     selected: selectedGroup == group.path,
+                                     collapsible: hasChildren(group.path),
+                                     collapsed: collapsedGroups.contains(group.path),
+                                     toggleFold: {
+                                         // A set insert/remove rather than a Bool per group: the
+                                         // default has to be "open", so absence has to mean
+                                         // expanded and only the closed branches are remembered.
+                                         if collapsedGroups.contains(group.path) {
+                                             collapsedGroups.remove(group.path)
+                                         } else {
+                                             collapsedGroups.insert(group.path)
+                                         }
+                                     }) {
                                 selectedGroup = group.path
                             }
                             .contextMenu {

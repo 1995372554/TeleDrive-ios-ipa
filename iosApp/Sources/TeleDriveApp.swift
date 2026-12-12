@@ -82,6 +82,10 @@ final class AppModel: ObservableObject {
     /// prone than another observer callback to thread through.
     @Published var settings: SettingsSnapshot?
 
+    /// The proxy screen's state, read on demand for the same reason as [settings]: the facade owns
+    /// the stored route and the shell only renders it.
+    @Published var proxy: ProxySnapshot?
+
     private var facade: IosAppFacade?
     /// Held so the observer outlives the call that registered it and cannot be deallocated
     /// while Kotlin still holds a reference to it.
@@ -669,6 +673,55 @@ final class AppModel: ObservableObject {
 
     func loadKeyBackupHint(done: @escaping (String?, String?) -> Void) {
         facade?.loadKeyBackupHint(onResult: done)
+    }
+
+    // ---- proxy ----------------------------------------------------------------------------
+
+    func reloadProxy() {
+        proxy = facade?.proxySnapshot()
+    }
+
+    /// Saves a route.
+    ///
+    /// `password` and `secret` are optional so the form can say "leave the stored one alone": a nil
+    /// means keep, an empty string means clear, and anything else replaces. The form never shows the
+    /// stored credential - only whether one exists - so passing nil is the normal case.
+    func saveProxy(type: String,
+                   host: String,
+                   port: Int32,
+                   username: String,
+                   password: String?,
+                   secret: String?,
+                   done: @escaping (String?) -> Void) {
+        facade?.saveProxy(type: type,
+                          host: host,
+                          port: port,
+                          username: username,
+                          password: password,
+                          secret: secret,
+                          onResult: { [weak self] message in
+            self?.reloadProxy()
+            done(message)
+        })
+    }
+
+    func setProxyEnabled(_ enabled: Bool, done: @escaping (String?) -> Void) {
+        facade?.setProxyEnabled(enabled: enabled, onResult: { [weak self] message in
+            self?.reloadProxy()
+            done(message)
+        })
+    }
+
+    func clearProxy(done: @escaping (String?) -> Void) {
+        facade?.clearProxy(onResult: { [weak self] message in
+            self?.reloadProxy()
+            done(message)
+        })
+    }
+
+    /// Parses a proxy link without saving it, so the form can show what it found first.
+    func parseProxyLink(_ link: String) -> ProxyPayload? {
+        facade?.parseProxyLink(link: link)
     }
 
     /// Reached from the facade exactly on the main thread.
