@@ -18,7 +18,21 @@ import kotlinx.serialization.json.Json
 internal data class DownloadRecord(
     val remoteFileId: String,
     val fileName: String,
-    val localPath: String,
+    /**
+     * The absolute path older builds wrote here.
+     *
+     * Kept so an existing history still decodes, but nothing resolves a path from it any more: iOS
+     * hands out a fresh container directory on reinstall, and a remembered absolute path then points
+     * into a directory that is gone - which reads as "the download disappeared". See [storedName].
+     */
+    val localPath: String = "",
+    /**
+     * The name of the readable copy inside the downloads directory.
+     *
+     * A name survives a container change because the directory is joined at read time. Empty for a
+     * record written before this field existed; [IosAppFacade] migrates those from [localPath].
+     */
+    val storedName: String = "",
     val sizeBytes: Long,
     val completedAtSeconds: Long,
     /** Which drive the file came from, so one drive's "already saved" list stays its own. */

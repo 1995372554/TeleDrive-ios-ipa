@@ -293,7 +293,10 @@ struct FilesView: View {
     @State private var selectedGroup: String?
     @State private var showingNewGroup = false
     @State private var newGroupName = ""
-    @State private var renameTarget: GroupSnapshot?
+    /// The folder being renamed, by path. A path rather than a snapshot: the row it came from is
+    /// rebuilt on every files-changed push, and holding the old one would rename a folder that is no
+    /// longer on screen.
+    @State private var renameFolderPath: String?
     @State private var renameText = ""
 
     /// Search text. Non-empty switches the list to a flat result list, because a hit buried under a
@@ -308,6 +311,15 @@ struct FilesView: View {
     /// The file opened from the list, handed to Quick Look.
     @State private var previewPath: String?
     @State private var showingClearCache = false
+    @State private var showingTrash = false
+    @State private var showingGallery = false
+
+    /// The folder the list is showing; empty is the drive root.
+    ///
+    /// The desktop build browses one folder at a time rather than expanding a tree, and this is the
+    /// whole of that state: the breadcrumb, the subfolder rows and the file rows are all derived
+    /// from this path, so there is nothing else that can disagree with it.
+    @State private var folderPath = ""
 
     /// Paths whose subfolders are hidden.
     ///
@@ -467,25 +479,78 @@ struct FilesView: View {
         groups.contains { $0.path.hasPrefix(path + "/") }
     }
 
-    /// The display name of the selected group, falling back to its path.
+    /// The name of the folder being shown, for the header and the empty state.
+    private var folderTitle: String {
+        listing.crumbs.last?.name.isEmpty == false
+            ? (listing.crumbs.last?.name ?? "")
+            : "全部文件"
+    }
+
+    /// The breadcrumb, drawn as one row inside the list so it scrolls with the content and cannot be
+    /// pushed off screen by the search bar.
+    private var breadcrumbRow: some View {
+        ScrollView(.horizontal, showsIndicators: false) {
+            HStack(spacing: 4) {
+                ForEach(Array(listing.crumbs.enumerated()), id: \.offset) { index, crumb in
+                    if index > 0 {
+                        Image(systemName: "chevron.right")
+                            .font(.caption2)
+                            .foregroundStyle(Color.secondary)
+                    }
+                    Button {
+                        folderPath = crumb.path
+                    } label: {
+                        Text(crumb.name.isEmpty ? "全部文件" : crumb.name)
+                            .font(.subheadline.weight(crumb.path == folderPath ? .semibold : .regular))
+                            .foregroundStyle(crumb.path == folderPath ? Color.accentColor : Color.secondary)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.vertical, 2)
+        }
+        .listRowInsets(EdgeInsets(top: 2, leading: 16, bottom: 2, trailing: 16))
+    }
+
+    /// The open folder's contents, straight from the facade.
     ///
-    /// A group renamed here shows the local name in the empty-state text too, so the sentence the
-    /// user reads matches the row they tapped.
-    private var selectedGroupName: String {
-        guard let selected = selectedGroup else { return "" }
-        // `first(where:)`, not `first`: the selection can outlive the group it names - a refresh
-        // that drops the last file of a pinned group removes the row, and a crash here would be
-        // the empty state of a screen the user is looking at.
-        return groups.first(where: { $0.path == selected })?.displayName ?? selected
+    /// Recomputed on each pass instead of cached: it costs one walk of the files already in memory,
+    /// and a cached copy would have to be invalidated on every files-changed push - the exact class
+    /// of bug that made the old tree show a folder's files in the wrong place.
+    private var listing: FolderListingSnapshot {
+        model.folderListing(
+            chatId: drive.chatId,
+            path: folderPath,
+            sort: sortKey,
+            ascending: sortAscending
+        )
+    }
+
+    /// The chosen order in the facade's terms, so the folder rows and the file rows share one order
+    /// instead of the shell re-sorting a list Kotlin already sorted.
+    private var sortKey: String {
+        switch sortOrder {
+        case .dateNewest, .dateOldest: return "date"
+        case .nameAscending, .nameDescending: return "name"
+        case .sizeLargest: return "size"
+        }
+    }
+
+    private var sortAscending: Bool {
+        switch sortOrder {
+        case .dateNewest, .nameDescending, .sizeLargest: return false
+        default: return true
+        }
     }
 
     /// The files the list is actually drawing, for the empty state and the header count.
+    ///
+    /// A search switches to the flat result list: a hit three folders down is the answer the user
+    /// typed for, and hiding it inside the folder they happen to be standing in would not be.
     private var visibleFiles: [FileSnapshot] {
-        guard showingTree else { return flatFiles }
-        return treeRows.compactMap { row in
-            if case .file(let file) = row { return file }
-            return nil
-        }
+        if !searchText.isEmpty { return flatFiles }
+        let here = listing.files
+        return savedOnly ? here.filter { $0.localPath != nil } : here
     }
 
     /// The list lives in the model, not here. An upload inserts its own row into
@@ -521,49 +586,45 @@ struct FilesView: View {
                     }
                 }
                 Section {
-                    if showingTree {
-                        // One row per folder and per file, in tree order. This is the whole point of
-                        // the rewrite: a folder's own files sit immediately under it instead of in a
-                        // separate flat list at the bottom of the screen.
-                        ForEach(treeRows) { row in
-                            switch row {
-                            case .folder(let group):
-                                GroupRow(name: group.displayName,
-                                         path: group.path,
-                                         count: Int(group.totalFileCount),
-                                         depth: Int(group.depth),
-                                         selected: selectedGroup == group.path,
-                                         collapsible: hasChildren(group.path),
-                                         collapsed: collapsedGroups.contains(group.path),
-                                         toggleFold: { toggleFold(group.path) }) {
-                                    // Tapping the row both opens the branch and makes it the upload
-                                    // target, so "upload into this folder" is one tap, not two.
-                                    if collapsedGroups.contains(group.path) {
-                                        collapsedGroups.remove(group.path)
-                                    }
-                                    selectedGroup = group.path
+                    if searchText.isEmpty {
+                        // Breadcrumb, then this folder's subfolders, then its files. One level at a
+                        // time is the desktop build's model and it is what makes the parent of a row
+                        // unambiguous: there is only one list, so nothing can be drawn under the
+                        // wrong folder.
+                        if listing.crumbs.count > 1 {
+                            breadcrumbRow
+                        }
+                        ForEach(listing.folders, id: \.path) { folder in
+                            GroupRow(
+                                name: folder.name,
+                                path: folder.path,
+                                // What a collapsed row shows there: everything beneath it, not just
+                                // the files sitting directly in it.
+                                count: Int(folder.totalFileCount),
+                                depth: 0,
+                                selected: false
+                            ) {
+                                folderPath = folder.path
+                            }
+                            .contextMenu {
+                                Button {
+                                    renameFolderPath = folder.path
+                                    renameText = folder.name
+                                } label: {
+                                    Label("重命名", systemImage: "pencil")
                                 }
-                                .contextMenu {
-                                    Button {
-                                        renameTarget = group
-                                        renameText = group.displayName
-                                    } label: {
-                                        Label("重命名", systemImage: "pencil")
+                                Button(role: .destructive) {
+                                    model.trashFolder(chatId: drive.chatId, path: folder.path) { message in
+                                        if let message { model.lastError = message }
+                                        if folderPath == folder.path { folderPath = "" }
                                     }
-                                    Button(role: .destructive) {
-                                        model.deleteGroup(chatId: drive.chatId, path: group.path) { message in
-                                            if let message { model.lastError = message }
-                                            if selectedGroup == group.path { selectedGroup = nil }
-                                        }
-                                    } label: {
-                                        Label("删除分组", systemImage: "trash")
-                                    }
+                                } label: {
+                                    Label("移到回收站", systemImage: "trash")
                                 }
-                            case .file(let file):
-                                fileRow(file)
                             }
                         }
-                    } else if gridMode {
+                    }
+                    if gridMode {
                         LazyVGrid(
                             columns: [GridItem(.adaptive(minimum: 96), spacing: 10)],
                             spacing: 10
@@ -589,14 +650,16 @@ struct FilesView: View {
                     }
                 } header: {
                     HStack {
-                        Text(selectedGroupName.isEmpty ? "全部文件" : selectedGroupName)
+                        Text(folderTitle)
                         Spacer()
                         if savedOnly {
                             Image(systemName: "arrow.down.circle.fill")
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
-                        Text("\(visibleFiles.count)")
+                        Text(searchText.isEmpty
+                             ? "\(Int(listing.totalFileCount))"
+                             : "\(visibleFiles.count)")
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }
@@ -633,6 +696,16 @@ struct FilesView: View {
             if let previewPath {
                 QuickLookPreview(url: URL(fileURLWithPath: previewPath))
                     .ignoresSafeArea()
+            }
+        }
+        .sheet(isPresented: $showingTrash) {
+            NavigationStack {
+                TrashView(drive: drive)
+            }
+        }
+        .sheet(isPresented: $showingGallery) {
+            NavigationStack {
+                GalleryView(drive: drive)
             }
         }
         .confirmationDialog(
@@ -697,6 +770,17 @@ struct FilesView: View {
                 // with no way to create one.
                 Menu {
                     Button {
+                        showingGallery = true
+                    } label: {
+                        Label("图库", systemImage: "photo.stack")
+                    }
+                    Button {
+                        showingTrash = true
+                    } label: {
+                        Label("回收站", systemImage: "trash")
+                    }
+                    Divider()
+                    Button {
                         pickingPhoto = true
                     } label: {
                         Label("照片或视频", systemImage: "photo.on.rectangle")
@@ -729,7 +813,7 @@ struct FilesView: View {
         .onChange(of: pickedItem) { item in
             guard let item else { return }
             pickedItem = nil
-            model.upload(picked: item, to: drive, folderPath: selectedGroup ?? "") { _ in }
+            model.upload(picked: item, to: drive, folderPath: folderPath) { _ in }
         }
         .fileImporter(
             isPresented: $showingImporter,
@@ -741,7 +825,7 @@ struct FilesView: View {
             guard case .success(let urls) = result, let url = urls.first else { return }
             let gotAccess = url.startAccessingSecurityScopedResource()
             defer { if gotAccess { url.stopAccessingSecurityScopedResource() } }
-            model.upload(url, to: drive, folderPath: selectedGroup ?? "") { _ in }
+            model.upload(url, to: drive, folderPath: folderPath) { _ in }
         }
         .refreshable { reload() }
         .task {
@@ -760,10 +844,10 @@ struct FilesView: View {
         .overlay {
             if visibleFiles.isEmpty && uploads.isEmpty && !loading {
                 ContentUnavailableViewCompat(
-                    title: selectedGroup == nil ? "驱动器是空的" : "这个分组是空的",
-                    message: selectedGroup == nil
+                    title: searchText.isEmpty && folderPath.isEmpty ? "驱动器是空的" : "这里还没有文件",
+                    message: searchText.isEmpty && folderPath.isEmpty
                         ? "在 Telegram 里往这个频道发送的文件也会显示在这里。"
-                        : "上传文件到“\(selectedGroupName)”，或回到“全部文件”查看已有的文件。"
+                        : "上传文件到“\(folderTitle)”，或点上面的面包屑回到上一层。"
                 )
             }
         }
@@ -779,7 +863,7 @@ struct FilesView: View {
                     // Follow the path the facade actually stored, which is the normalised one:
                     // Kotlin collapses doubled and trailing separators, so selecting the raw text
                     // would filter the list to nothing and look like the files had vanished.
-                    if let stored = Self.normaliseGroupPath(wanted) { selectedGroup = stored }
+                    if let stored = Self.normaliseGroupPath(wanted) { folderPath = stored }
                 }
             }
             Button("取消", role: .cancel) {}
@@ -787,13 +871,13 @@ struct FilesView: View {
             Text("用 / 分隔可以建子分组，例如“照片/2024”。分组保存在文件的描述里，其他端也能看到。")
         }
         .alert("重命名分组", isPresented: Binding(
-            get: { renameTarget != nil },
-            set: { if !$0 { renameTarget = nil } }
+            get: { renameFolderPath != nil },
+            set: { if !$0 { renameFolderPath = nil } }
         )) {
             TextField("分组名称", text: $renameText)
             Button("保存") {
-                guard let target = renameTarget else { return }
-                model.renameGroup(chatId: drive.chatId, path: target.path, name: renameText) { message in
+                guard let target = renameFolderPath else { return }
+                model.renameGroup(chatId: drive.chatId, path: target, name: renameText) { message in
                     if let message { model.lastError = message }
                 }
             }
@@ -806,22 +890,25 @@ struct FilesView: View {
             isPresented: $showingConfirmDelete,
             titleVisibility: .visible
         ) {
-            Button("删除", role: .destructive) {
-                model.deleteFiles(confirmDelete, chatId: drive.chatId) { message in
+            Button("移到回收站", role: .destructive) {
+                model.moveToTrash(
+                    chatId: drive.chatId,
+                    messageIds: confirmDelete.map { $0.messageId }
+                ) { message in
                     if let message { model.lastError = message }
                 }
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("这会把文件从 Telegram 频道里永久删除，其他设备上也会消失。")
+            Text("文件会进入回收站，可以随时恢复；在回收站里再删除才会真正从频道里消失。")
         }
     }
 
     private var deleteTitle: String {
         if confirmDelete.count == 1, let only = confirmDelete.first {
-            return "删除“\(only.fileName)”？"
+            return "把“\(only.fileName)”移到回收站？"
         }
-        return "删除 \(confirmDelete.count) 个文件？"
+        return "把 \(confirmDelete.count) 个文件移到回收站？"
     }
 
     /// The same collapsing `IosFileGroups.normalise` does, so the view can name the group it just

@@ -1,0 +1,205 @@
+import SwiftUI
+
+/// The gallery, matching the desktop tabs: everything, photos, videos - newest first, grouped by the
+/// day the file was sent.
+///
+/// The day grouping happens here rather than in Kotlin because the boundary is the user's calendar's
+/// and not UTC's: a photo sent at 23:30 belongs to that evening, and a midnight computed in Kotlin
+/// would file it under the next day for half the world.
+struct GalleryView: View {
+    let drive: DriveSnapshot
+
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+
+    @State private var tab = 0
+    @State private var previewPath: String?
+
+    private var tabKey: String {
+        switch tab {
+        case 1: return "photos"
+        case 2: return "videos"
+        default: return "all"
+        }
+    }
+
+    private var files: [FileSnapshot] {
+        model.galleryFiles(chatId: drive.chatId, tab: tabKey)
+    }
+
+    /// One entry per day that has media, most recent day first.
+    private var days: [GalleryDay] {
+        let calendar = Calendar.current
+        var buckets: [Date: [FileSnapshot]] = [:]
+        for file in files {
+            let day = calendar.startOfDay(for: Date(timeIntervalSince1970: Double(file.dateSeconds)))
+            buckets[day, default: []].append(file)
+        }
+        return buckets.keys.sorted(by: >).map { day in
+            GalleryDay(
+                day: day,
+                files: (buckets[day] ?? []).sorted { $0.dateSeconds > $1.dateSeconds }
+            )
+        }
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker("内容", selection: $tab) {
+                Text("全部").tag(0)
+                Text("照片").tag(1)
+                Text("视频").tag(2)
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 16)
+            .padding(.top, 8)
+            .padding(.bottom, 4)
+
+            if days.isEmpty {
+                Spacer()
+                Text("这个驱动器里还没有照片或视频。")
+                    .font(.footnote)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .padding(.horizontal, 32)
+                Spacer()
+            } else {
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10, pinnedViews: [.sectionHeaders]) {
+                        ForEach(days) { group in
+                            Section {
+                                LazyVGrid(
+                                    columns: [GridItem(.adaptive(minimum: 104), spacing: 2)],
+                                    spacing: 2
+                                ) {
+                                    ForEach(group.files, id: \.messageId) { file in
+                                        GalleryTile(file: file) { open(file) }
+                                    }
+                                }
+                            } header: {
+                                Text(dayLabel(group.day))
+                                    .font(.subheadline.weight(.semibold))
+                                    .padding(.horizontal, 16)
+                                    .padding(.vertical, 6)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                                    .background(.thinMaterial)
+                            }
+                        }
+                    }
+                    .padding(.bottom, 16)
+                }
+            }
+        }
+        .navigationTitle("图库")
+        .navigationBarTitleDisplayMode(.inline)
+        .toolbar {
+            ToolbarItem(placement: .cancellationAction) {
+                Button("完成") { dismiss() }
+            }
+        }
+        .sheet(isPresented: Binding(
+            get: { previewPath != nil },
+            set: { if !$0 { previewPath = nil } }
+        )) {
+            if let previewPath {
+                QuickLookPreview(url: URL(fileURLWithPath: previewPath))
+                    .ignoresSafeArea()
+            }
+        }
+    }
+
+    /// Opens what this device holds, or starts the download that will let it be opened. The same
+    /// rule the file row uses, so a tap means one thing everywhere.
+    private func open(_ file: FileSnapshot) {
+        if let path = file.localPath, !path.isEmpty {
+            previewPath = path
+        } else {
+            model.download(file)
+        }
+    }
+
+    private func dayLabel(_ day: Date) -> String {
+        let calendar = Calendar.current
+        if calendar.isDateInToday(day) { return "今天" }
+        if calendar.isDateInYesterday(day) { return "昨天" }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "zh_CN")
+        // The year is only worth the width when it is not this one; a wall of "2026年" is noise.
+        let sameYear = calendar.component(.year, from: day) == calendar.component(.year, from: Date())
+        formatter.dateFormat = sameYear ? "M月d日 EEEE" : "yyyy年M月d日"
+        return formatter.string(from: day)
+    }
+}
+
+/// One day's worth of media.
+private struct GalleryDay: Identifiable {
+    let day: Date
+    let files: [FileSnapshot]
+
+    var id: Date { day }
+}
+
+/// One square in the grid: the thumbnail if Telegram has one, the kind's glyph if not.
+///
+/// A single shared `GalleryTile` type rather than a closure per cell, because each cell owns a
+/// thumbnail it must release - holding those in the day struct would keep every image alive for as
+/// long as the gallery is open.
+private struct GalleryTile: View {
+    let file: FileSnapshot
+    let action: () -> Void
+
+    @EnvironmentObject private var model: AppModel
+    @State private var thumbnail: UIImage?
+
+    var body: some View {
+        Button(action: action) {
+            ZStack {
+                Rectangle()
+                    .fill(Color.secondary.opacity(0.12))
+                if let thumbnail {
+                    Image(uiImage: thumbnail)
+                        .resizable()
+                        .scaledToFill()
+                        .frame(height: 104)
+                        .clipped()
+                } else {
+                    Image(systemName: mimeSymbol(file.mimeType))
+                        .font(.title3)
+                        .foregroundStyle(.secondary)
+                }
+                if file.mimeType.lowercased().hasPrefix("video/") {
+                    Image(systemName: "play.circle.fill")
+                        .font(.title2)
+                        .foregroundStyle(.white.opacity(0.9))
+                        .shadow(radius: 2)
+                }
+                if file.locked {
+                    VStack {
+                        HStack {
+                            Spacer()
+                            Image(systemName: "lock.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.white)
+                                .padding(4)
+                                .background(Color.orange.opacity(0.85))
+                                .clipShape(RoundedRectangle(cornerRadius: 4))
+                        }
+                        Spacer()
+                    }
+                    .padding(4)
+                }
+            }
+            .frame(height: 104)
+            .clipped()
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .task(id: file.messageId) {
+            guard thumbnail == nil, file.wantsThumbnail else { return }
+            model.thumbnail(chatId: file.chatId, messageId: file.messageId) { data in
+                guard let data, let image = UIImage(data: data) else { return }
+                thumbnail = image
+            }
+        }
+    }
+}

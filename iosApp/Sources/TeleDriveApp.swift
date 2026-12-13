@@ -736,6 +736,108 @@ final class AppModel: ObservableObject {
         })
     }
 
+    // MARK: - Folder browsing, trash and the gallery
+
+    /// One folder's contents, straight from the facade.
+    ///
+    /// Not cached in a `@Published` dictionary like [groupsByChat]: the answer depends on which
+    /// folder is open, so caching it here would mean invalidating it on every push and every
+    /// navigation, and the facade already keeps the rows it builds this from.
+    func folderListing(chatId: Int64, path: String, sort: String, ascending: Bool) -> FolderListingSnapshot {
+        guard let facade else {
+            return FolderListingSnapshot(
+                chatId: chatId,
+                path: path,
+                crumbs: [],
+                folders: [],
+                files: [],
+                totalFileCount: 0
+            )
+        }
+        return facade.folderListing(chatId: chatId, path: path, sort: sort, ascending: ascending)
+    }
+
+    func trashEntries(chatId: Int64) -> [TrashEntrySnapshot] {
+        facade?.trashEntries(chatId: chatId) ?? []
+    }
+
+    func galleryFiles(chatId: Int64, tab: String) -> [FileSnapshot] {
+        facade?.galleryFiles(chatId: chatId, tab: tab) ?? []
+    }
+
+    func moveToTrash(chatId: Int64, messageIds: [Int64], done: @escaping (String?) -> Void) {
+        guard let facade else {
+            done("TeleDrive is still starting up.")
+            return
+        }
+        // Kotlin's `List<Long>` arrives as `[KotlinLong]`, so the ids are boxed here rather than
+        // leaking that detail into the views.
+        let ids = messageIds.map { KotlinLong(value: $0) }
+        facade.moveToTrash(chatId: chatId, messageIds: ids, onResult: { [weak self] message in
+            if let message { self?.lastError = message }
+            done(message)
+        })
+    }
+
+    func trashFolder(chatId: Int64, path: String, done: @escaping (String?) -> Void) {
+        guard let facade else {
+            done("TeleDrive is still starting up.")
+            return
+        }
+        facade.trashFolder(chatId: chatId, path: path, onResult: { [weak self] message in
+            if let message { self?.lastError = message }
+            self?.refreshGroups(chatId: chatId)
+            done(message)
+        })
+    }
+
+    func restoreFromTrash(chatId: Int64, messageIds: [Int64], done: @escaping (String?) -> Void) {
+        guard let facade else {
+            done("TeleDrive is still starting up.")
+            return
+        }
+        let ids = messageIds.map { KotlinLong(value: $0) }
+        facade.restoreFromTrash(chatId: chatId, messageIds: ids, onResult: { [weak self] message in
+            if let message { self?.lastError = message }
+            done(message)
+        })
+    }
+
+    func deleteFromTrash(chatId: Int64, messageIds: [Int64], done: @escaping (String?) -> Void) {
+        guard let facade else {
+            done("TeleDrive is still starting up.")
+            return
+        }
+        let ids = messageIds.map { KotlinLong(value: $0) }
+        facade.deleteFromTrash(chatId: chatId, messageIds: ids, onResult: { [weak self] message in
+            if let message { self?.lastError = message }
+            self?.reloadSaved()
+            done(message)
+        })
+    }
+
+    func emptyTrash(chatId: Int64, done: @escaping (String?) -> Void) {
+        guard let facade else {
+            done("TeleDrive is still starting up.")
+            return
+        }
+        facade.emptyTrash(chatId: chatId, onResult: { [weak self] message in
+            if let message { self?.lastError = message }
+            self?.reloadSaved()
+            done(message)
+        })
+    }
+
+    func clearExpiredTrash(chatId: Int64, retentionDays: Int32, done: @escaping (String?) -> Void) {
+        guard let facade else {
+            done(nil)
+            return
+        }
+        facade.clearExpiredTrash(chatId: chatId, retentionDays: retentionDays, onResult: { message in
+            done(message)
+        })
+    }
+
     /// Single upload path. Both entry points end here, so the progress row, the error surface and
     /// the post-upload insertion cannot drift apart between them.
     ///

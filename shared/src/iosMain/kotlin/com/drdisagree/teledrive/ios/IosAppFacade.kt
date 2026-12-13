@@ -263,6 +263,15 @@ class IosAppFacade(
     private val downloads = IosDownloadHistory(directories)
 
     /**
+     * When this device moved a message to the trash.
+     *
+     * The caption carries the same stamp, so a file trashed here is trashed elsewhere too; this file
+     * only answers for rows the caption cannot speak for - a cached page served before the channel is
+     * read again, or a file whose caption predates manifests.
+     */
+    private val trashIndex = IosTrashIndex(directories)
+
+    /**
      * The uploads that already ended, so a failure survives closing the panel or relaunching.
      *
      * Written from [updateUpload], which is the one place an upload reaches a terminal state, so
@@ -1547,7 +1556,9 @@ class IosAppFacade(
      * list that cannot show its groups should still show its files.
      */
     fun groups(chatId: Long): List<GroupSnapshot> {
-        val files = _files.value[chatId].orEmpty()
+        // Trashed files keep their folder path but must not be counted: a group whose every file is
+        // in the trash would otherwise show a size and then open on an empty list.
+        val files = _files.value[chatId].orEmpty().filter { it.trashedAt == null }
         // Direct membership only: a file in "Photos/2024" counts for "Photos/2024", not for its
         // parent, or a parent's badge would read as the total of everything beneath it.
         val direct = files.map { it.folderPath }.filter { it.isNotEmpty() }.groupingBy { it }.eachCount()
@@ -1587,6 +1598,345 @@ class IosAppFacade(
                 totalFileCount = totals[path] ?: 0,
                 pinned = path in pinnedPaths,
             )
+        }
+    }
+
+    // ------------------------------------------------------------ folders, trash and the gallery
+    //
+    // The desktop build browses one folder at a time: enter a folder, see its subfolders and then its
+    // files, walk back up through a breadcrumb. The earlier version of this facade returned every
+    // path in one flat list and let the shell rebuild a tree from `depth`, which interleaved
+    // unrelated branches and hung children under the wrong parent - the "the grouping is a mess"
+    // report. The functions below are that one-level-at-a-time model, built on the paths the
+    // manifests already carry, so nothing has to be migrated to use them.
+
+    /**
+     * One folder's contents: its subfolders, then its files, plus the breadcrumb back to the root.
+     *
+     * [sort] is "name", "date", "size" or "kind", matching the desktop sort menu; [ascending] is the
+     * direction of that field. Folders and files are ordered separately, as they are there, so the
+     * direction never shuffles folders into the middle of the file list.
+     *
+     * Synchronous like [groups]: this reads the rows already in memory plus one small local file.
+     */
+    fun folderListing(
+        chatId: Long,
+        path: String,
+        sort: String,
+        ascending: Boolean,
+    ): FolderListingSnapshot {
+        val here = normaliseFolder(path)
+        val rows = _files.value[chatId].orEmpty().filter { it.trashedAt == null }
+        // Direct membership only, so a parent's badge is not the total of everything beneath it.
+        val direct = HashMap<String, Int>()
+        rows.forEach { file ->
+            val folder = normaliseFolder(file.folderPath)
+            if (folder.isEmpty()) return@forEach
+            direct[folder] = (direct[folder] ?: 0) + 1
+        }
+        // Rolled up one level at a time: "how many files are under Photos" cannot come from the
+        // direct map, and recomputing it per row would walk the whole drive for every folder.
+        val totals = HashMap<String, Int>()
+        direct.forEach { (folder, count) ->
+            var cursor = folder
+            while (cursor.isNotEmpty()) {
+                totals[cursor] = (totals[cursor] ?: 0) + count
+                cursor = parentFolderOf(cursor)
+            }
+        }
+        val pinned = fileGroups.groups(chatId).map { normaliseFolder(it.path) }
+        val known = LinkedHashSet<String>()
+        (direct.keys + pinned).forEach { folder ->
+            if (folder.isEmpty()) return@forEach
+            var cursor = folder
+            while (cursor.isNotEmpty()) {
+                known += cursor
+                cursor = parentFolderOf(cursor)
+            }
+        }
+        val pinnedPaths = pinned.toSet()
+        val folders = known
+            .filter { parentFolderOf(it) == here }
+            .map { child ->
+                FolderSnapshot(
+                    chatId = chatId,
+                    path = child,
+                    name = fileGroups.displayNameOf(chatId, child).ifEmpty { leafNameOf(child) },
+                    directFileCount = direct[child] ?: 0,
+                    totalFileCount = totals[child] ?: 0,
+                    subfolderCount = known.count { parentFolderOf(it) == child },
+                    pinned = child in pinnedPaths,
+                )
+            }
+            .sortedWith(compareBy<FolderSnapshot> { it.name.lowercase() }.thenBy { it.name })
+        val files = sortFiles(rows.filter { normaliseFolder(it.folderPath) == here }, sort, ascending)
+        return FolderListingSnapshot(
+            chatId = chatId,
+            path = here,
+            crumbs = crumbsFor(here),
+            folders = if (ascending) folders else folders.reversed(),
+            files = files,
+            totalFileCount = totals[here] ?: files.size,
+        )
+    }
+
+    /**
+     * What the trash holds for this drive, newest first.
+     *
+     * Trashed rows stay in the facade's list and are hidden from [IosAppObserver.onFilesChanged], so
+     * this is a filter over what is already in memory rather than a second query.
+     */
+    fun trashEntries(chatId: Long): List<TrashEntrySnapshot> = _files.value[chatId].orEmpty()
+        .filter { it.trashedAt != null }
+        .sortedByDescending { it.trashedAt ?: 0L }
+        .map { row ->
+            TrashEntrySnapshot(
+                chatId = chatId,
+                messageId = row.messageId,
+                remoteFileId = row.remoteFileId,
+                fileName = row.fileName,
+                mimeType = row.mimeType,
+                sizeBytes = row.sizeBytes,
+                folderPath = row.folderPath,
+                trashedAt = row.trashedAt ?: 0L,
+                encrypted = row.encrypted,
+                locked = row.locked,
+            )
+        }
+
+    fun moveToTrash(chatId: Long, messageIds: List<Long>, onResult: (String?) -> Unit) {
+        scope.launch {
+            val result = runCatching {
+                val rows = _files.value[chatId].orEmpty()
+                val targets = messageIds.mapNotNull { id -> rows.firstOrNull { it.messageId == id } }
+                require(targets.isNotEmpty()) { "nothing to move to the trash" }
+                stampTrash(chatId, targets)
+            }
+            val message = result.exceptionOrNull()?.let { it.message ?: it::class.simpleName }
+            deliver { onResult(message) }
+        }
+    }
+
+    /**
+     * Trashes everything under one folder, as the desktop build does.
+     *
+     * A folder here has no row of its own - it exists because files name it - so trashing it means
+     * trashing its files, and the folder disappears when it has none left. The pin is dropped too:
+     * otherwise a folder the user created would sit in the list empty and unopenable.
+     */
+    fun trashFolder(chatId: Long, path: String, onResult: (String?) -> Unit) {
+        scope.launch {
+            val result = runCatching {
+                val folder = normaliseFolder(path)
+                require(folder.isNotEmpty()) { "the drive root cannot be trashed" }
+                val targets = _files.value[chatId].orEmpty().filter { row ->
+                    if (row.trashedAt != null) return@filter false
+                    val rowPath = normaliseFolder(row.folderPath)
+                    rowPath == folder || rowPath.startsWith("$folder/")
+                }
+                require(targets.isNotEmpty()) { "this folder holds no files" }
+                stampTrash(chatId, targets)
+                fileGroups.unpin(chatId, folder)
+            }
+            val message = result.exceptionOrNull()?.let { it.message ?: it::class.simpleName }
+            deliver { onResult(message) }
+        }
+    }
+
+    fun restoreFromTrash(chatId: Long, messageIds: List<Long>, onResult: (String?) -> Unit) {
+        scope.launch {
+            val result = runCatching {
+                val rows = _files.value[chatId].orEmpty()
+                val targets = messageIds.mapNotNull { id -> rows.firstOrNull { it.messageId == id } }
+                require(targets.isNotEmpty()) { "nothing to restore" }
+                rewriteTrash(chatId, targets, null)
+                trashIndex.restore(messageIds)
+                val ids = messageIds.toSet()
+                publishFiles(chatId, rows.map { row -> if (row.messageId in ids) row.copy(trashedAt = null) else row })
+            }
+            val message = result.exceptionOrNull()?.let { it.message ?: it::class.simpleName }
+            deliver { onResult(message) }
+        }
+    }
+
+    /**
+     * Deletes for good, then removes every trace on this device.
+     *
+     * The order matters: the messages go first, so a failure there leaves the rows in place and the
+     * user can retry, instead of a row vanishing from the trash while the file is still in the
+     * channel. The local copy goes with it - a deleted file should not keep occupying the device.
+     */
+    fun deleteFromTrash(chatId: Long, messageIds: List<Long>, onResult: (String?) -> Unit) {
+        scope.launch {
+            val result = runCatching {
+                require(messageIds.isNotEmpty()) { "nothing to delete" }
+                client.deleteMessages(chatId, messageIds)
+                forgetDeleted(chatId, messageIds)
+            }
+            val message = result.exceptionOrNull()?.let { it.message ?: it::class.simpleName }
+            deliver { onResult(message) }
+        }
+    }
+
+    fun emptyTrash(chatId: Long, onResult: (String?) -> Unit) {
+        val ids = _files.value[chatId].orEmpty().filter { it.trashedAt != null }.map { it.messageId }
+        if (ids.isEmpty()) {
+            deliver { onResult(null) }
+            return
+        }
+        deleteFromTrash(chatId, ids, onResult)
+    }
+
+    /**
+     * Deletes what has been in the trash longer than [retentionDays].
+     *
+     * Called on entering the trash rather than on a timer: iOS gives no background execution here,
+     * and a sweep the user never watches is indistinguishable from one that did not run.
+     */
+    fun clearExpiredTrash(chatId: Long, retentionDays: Int, onResult: (String?) -> Unit) {
+        if (retentionDays <= 0) {
+            deliver { onResult(null) }
+            return
+        }
+        val cutoff = currentTimeSeconds() - retentionDays.toLong() * 86_400L
+        val ids = _files.value[chatId].orEmpty()
+            .filter { row -> row.trashedAt?.let { it < cutoff } == true }
+            .map { it.messageId }
+        if (ids.isEmpty()) {
+            deliver { onResult(null) }
+            return
+        }
+        deleteFromTrash(chatId, ids, onResult)
+    }
+
+    /**
+     * Media for the gallery, newest first.
+     *
+     * [tab] is "all", "photos" or "videos" - the desktop tabs minus "albums", which there means the
+     * device's own photo library and has no counterpart here. Days are not grouped in Kotlin on
+     * purpose: the shell already has a calendar with the user's time zone, and grouping by a UTC
+     * midnight would put late-night photos on the wrong day.
+     */
+    fun galleryFiles(chatId: Long, tab: String): List<FileSnapshot> =
+        _files.value[chatId].orEmpty()
+            .filter { it.trashedAt == null }
+            .filter { file ->
+                val mime = file.mimeType.lowercase()
+                when (tab.lowercase()) {
+                    "photos" -> mime.startsWith("image/")
+                    "videos" -> mime.startsWith("video/")
+                    else -> mime.startsWith("image/") || mime.startsWith("video/")
+                }
+            }
+            .sortedByDescending { it.dateSeconds }
+
+    /**
+     * Stamps the rows as trashed: caption first where a manifest exists, local index always.
+     *
+     * The caption is what makes the trash visible to the Android and desktop builds, so it is
+     * rewritten whenever there is a manifest to rewrite. A file uploaded by a build that predates
+     * manifests has none - overwriting its caption would throw away whatever note it carries - so
+     * only the local index learns about that one, and it is trashed on this device alone. That limit
+     * is real, and preferable to destroying a caption to hide it.
+     */
+    private suspend fun stampTrash(chatId: Long, targets: List<FileSnapshot>) {
+        val stamp = currentTimeSeconds()
+        rewriteTrash(chatId, targets, stamp)
+        trashIndex.move(
+            targets.map { row ->
+                TrashRecord(
+                    messageId = row.messageId,
+                    remoteFileId = row.remoteFileId,
+                    trashedAt = stamp,
+                    folderPath = row.folderPath,
+                    fileName = row.fileName,
+                )
+            },
+        )
+        val ids = targets.map { it.messageId }.toSet()
+        publishFiles(
+            chatId,
+            _files.value[chatId].orEmpty().map { row ->
+                if (row.messageId in ids) row.copy(trashedAt = stamp) else row
+            },
+        )
+    }
+
+    private suspend fun rewriteTrash(chatId: Long, targets: List<FileSnapshot>, stamp: Long?) {
+        targets.forEach { row ->
+            val manifest = manifestOf(row.caption) ?: return@forEach
+            val sealed = isSealedCaption(row.caption)
+            client.editCaption(
+                chatId,
+                row.messageId,
+                manifestCodec.encode(manifest.copy(trashedAt = stamp), sealed),
+            )
+        }
+    }
+
+    private fun forgetDeleted(chatId: Long, messageIds: List<Long>) {
+        val ids = messageIds.toSet()
+        val rows = _files.value[chatId].orEmpty()
+        rows.filter { it.messageId in ids }.forEach { row ->
+            val record = downloads.record(row.remoteFileId)
+            if (record != null) {
+                storedPathOf(record)?.let { path -> runCatching { removeFile(path) } }
+                downloads.forget(listOf(row.remoteFileId))
+            }
+        }
+        cache.forgetFiles(chatId, ids)
+        trashIndex.forget(messageIds)
+        publishFiles(chatId, rows.filterNot { it.messageId in ids })
+    }
+
+    private fun sortFiles(files: List<FileSnapshot>, sort: String, ascending: Boolean): List<FileSnapshot> {
+        val base = when (sort) {
+            "date" -> files.sortedBy { it.dateSeconds }
+            "size" -> files.sortedBy { it.sizeBytes }
+            "kind" -> files.sortedWith(
+                compareBy<FileSnapshot> { kindRankOf(it.mimeType) }.thenBy { it.fileName.lowercase() },
+            )
+            else -> files.sortedWith(
+                compareBy<FileSnapshot> { it.fileName.lowercase() }.thenBy { it.fileName },
+            )
+        }
+        return if (ascending) base else base.reversed()
+    }
+
+    /**
+     * The breadcrumb for a path, root first.
+     *
+     * The root's label is left empty on purpose: the shell owns the localization of "All files", and
+     * a translated string baked into Kotlin would be the only one it could not change.
+     */
+    private fun crumbsFor(path: String): List<CrumbSnapshot> {
+        val crumbs = mutableListOf(CrumbSnapshot(path = "", name = ""))
+        if (path.isEmpty()) return crumbs
+        var cursor = ""
+        path.split('/').forEach { segment ->
+            cursor = if (cursor.isEmpty()) segment else "$cursor/$segment"
+            crumbs += CrumbSnapshot(path = cursor, name = segment)
+        }
+        return crumbs
+    }
+
+    private fun normaliseFolder(path: String): String =
+        path.split('/').filter { it.isNotBlank() }.joinToString("/")
+
+    private fun parentFolderOf(path: String): String =
+        path.substringBeforeLast('/', missingDelimiterValue = "")
+
+    private fun leafNameOf(path: String): String = path.substringAfterLast('/')
+
+    private fun kindRankOf(mimeType: String): Int {
+        val mime = mimeType.lowercase()
+        return when {
+            mime.startsWith("image/") -> 0
+            mime.startsWith("video/") -> 1
+            mime.startsWith("audio/") -> 2
+            mime == "application/pdf" || mime.startsWith("text/") -> 3
+            mime.contains("zip") || mime.contains("archive") || mime.contains("compressed") -> 4
+            else -> 5
         }
     }
 
@@ -1754,7 +2104,7 @@ class IosAppFacade(
             SavedFile(
                 remoteFileId = it.remoteFileId,
                 fileName = it.fileName,
-                localPath = it.localPath,
+                localPath = storedPathOf(it).orEmpty(),
                 sizeBytes = it.sizeBytes,
                 completedAtSeconds = it.completedAtSeconds,
                 chatId = it.chatId,
@@ -1768,8 +2118,10 @@ class IosAppFacade(
             deliver { onResult(null) }
             return
         }
-        runCatching { removeFile(record.localPath) }
-            .onFailure { SafeLog.w(TAG, "could not delete ${record.localPath}", it) }
+        storedPathOf(record)?.let { path ->
+            runCatching { removeFile(path) }
+                .onFailure { SafeLog.w(TAG, "could not delete $path", it) }
+        }
         downloads.forget(listOf(remoteFileId))
         _files.value[record.chatId]?.let { rows -> publishFiles(record.chatId, rows) }
         deliver { onResult(null) }
@@ -1778,8 +2130,10 @@ class IosAppFacade(
     fun clearSavedFiles(onResult: (String?) -> Unit) {
         val records = downloads.load().values.toList()
         records.forEach { record ->
-            runCatching { removeFile(record.localPath) }
-                .onFailure { SafeLog.w(TAG, "could not delete ${record.localPath}", it) }
+            storedPathOf(record)?.let { path ->
+                runCatching { removeFile(path) }
+                    .onFailure { SafeLog.w(TAG, "could not delete $path", it) }
+            }
         }
         downloads.clear()
         _files.value.keys.toList().forEach { chatId ->
@@ -2046,7 +2400,8 @@ class IosAppFacade(
                             DownloadRecord(
                                 remoteFileId = remoteFileId,
                                 fileName = known?.fileName ?: path.substringAfterLast('/'),
-                                localPath = path,
+                                // The name, not the path: see storedPathOf.
+                                storedName = path.substringAfterLast('/'),
                                 sizeBytes = known?.sizeBytes
                                     ?: _downloads.value[remoteFileId]?.totalBytes
                                     ?: 0L,
@@ -2626,6 +2981,7 @@ class IosAppFacade(
             // drive filled by the Android build shows its groups here without any migration.
             folderPath = manifest?.folderPath.orEmpty(),
             folderId = manifest?.folderId,
+            trashedAt = manifest?.trashedAt,
         )
     }
 
@@ -2657,9 +3013,23 @@ class IosAppFacade(
     }
 
     private fun publishFiles(chatId: Long, files: List<FileSnapshot>) {
-        val withLocal = attachDownloaded(files)
-        _files.value = _files.value + (chatId to withLocal)
-        dispatch { it.onFilesChanged(chatId, withLocal) }
+        val stamped = attachTrashState(attachDownloaded(files))
+        _files.value = _files.value + (chatId to stamped)
+        // Trashed rows stay in this map and are hidden from the subscriber: the trash view reads it,
+        // the drive list must never see them.
+        dispatch { it.onFilesChanged(chatId, stamped.filter { row -> row.trashedAt == null }) }
+    }
+
+    /** Applies the local trash stamps to rows whose caption left them unstamped. */
+    private fun attachTrashState(files: List<FileSnapshot>): List<FileSnapshot> {
+        if (files.isEmpty()) return files
+        val stamps = trashIndex.load()
+        if (stamps.isEmpty()) return files
+        return files.map { file ->
+            if (file.trashedAt != null) return@map file
+            val stamp = stamps[file.messageId]?.trashedAt ?: return@map file
+            file.copy(trashedAt = stamp)
+        }
     }
 
     /**
@@ -2675,8 +3045,27 @@ class IosAppFacade(
         if (saved.isEmpty()) return files
         return files.map { file ->
             val record = saved[file.remoteFileId] ?: return@map file
-            if (file.localPath == record.localPath) file else file.copy(localPath = record.localPath)
+            // A record whose copy is gone reads as "not downloaded" instead of as a path into a
+            // container this install no longer has.
+            val path = storedPathOf(record) ?: return@map file.copy(localPath = null)
+            if (file.localPath == path) file else file.copy(localPath = path)
         }
+    }
+
+    /**
+     * The absolute path of a saved copy, or null when the copy is no longer where it was.
+     *
+     * Records keep the file's name rather than its directory: iOS hands the app a new container on
+     * reinstall, so an absolute path written by the previous build points into a directory that is
+     * gone - which is how "the file I downloaded cannot be opened any more" happened after an
+     * overwrite install. Joining the directory at read time also makes a copy the user deleted in the
+     * Files app read as "not downloaded", which is the truth.
+     */
+    private fun storedPathOf(record: DownloadRecord): String? {
+        val name = record.storedName.ifEmpty { record.localPath.substringAfterLast('/') }
+        if (name.isBlank()) return null
+        val path = "${directories.downloads}/$name"
+        return if (fileExists(path)) path else null
     }
 
     /** The row for a remote file that is already on screen in some drive, if there is one. */
@@ -2965,6 +3354,13 @@ data class FileSnapshot(
     val folderPath: String = "",
     val folderId: String? = null,
     /**
+     * When this file was moved to the trash, or null while it is live.
+     *
+     * A stamped row stays in the facade's list so the trash view can show it; it is filtered out of
+     * everything the drive lists publish, which is what "move to trash" has to mean.
+     */
+    val trashedAt: Long? = null,
+    /**
      * The readable copy of this file on this device, or null when it has not been downloaded here.
      *
      * Filled from [IosDownloadHistory] when a list is published, so the shell can offer "open"
@@ -3072,6 +3468,61 @@ data class GroupSnapshot(
      */
     val totalFileCount: Int = 0,
     val pinned: Boolean = false
+)
+
+/** One step of the breadcrumb. [path] is the folder to navigate to; empty means the drive root. */
+data class CrumbSnapshot(
+    val path: String,
+    /** Empty for the root: the shell supplies that label so it can be localized. */
+    val name: String,
+)
+
+/**
+ * One subfolder of the folder being listed.
+ *
+ * [subfolderCount] is what the desktop build draws beside the name, and [totalFileCount] is what a
+ * collapsed row shows. Both are computed in [IosAppFacade.folderListing] from the path prefixes, so
+ * a folder costs no query of its own.
+ */
+data class FolderSnapshot(
+    val chatId: Long,
+    val path: String,
+    val name: String,
+    val directFileCount: Int,
+    val totalFileCount: Int,
+    val subfolderCount: Int,
+    /** True when this folder exists only because it was created on this device. */
+    val pinned: Boolean,
+)
+
+/** One folder's contents, in the order the shell draws them: crumbs, folders, then files. */
+data class FolderListingSnapshot(
+    val chatId: Long,
+    val path: String,
+    val crumbs: List<CrumbSnapshot>,
+    val folders: List<FolderSnapshot>,
+    val files: List<FileSnapshot>,
+    val totalFileCount: Int,
+)
+
+/**
+ * One row of the trash.
+ *
+ * A flat shape rather than a [FileSnapshot]: what the trash screen needs is the name, when it was
+ * thrown away and where it came from, and carrying the whole file row would invite the list to
+ * treat a trashed file as a live one.
+ */
+data class TrashEntrySnapshot(
+    val chatId: Long,
+    val messageId: Long,
+    val remoteFileId: String,
+    val fileName: String,
+    val mimeType: String,
+    val sizeBytes: Long,
+    val folderPath: String,
+    val trashedAt: Long,
+    val encrypted: Boolean,
+    val locked: Boolean,
 )
 
 /**
