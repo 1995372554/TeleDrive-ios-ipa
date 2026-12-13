@@ -267,6 +267,34 @@ internal class IosDriveCache(private val directories: IosStorageDirectories) {
 
     // ---- plumbing -------------------------------------------------------------------------
 
+    /**
+     * Rewrites cached rows in place after their name, folder or trash stamp changed here.
+     *
+     * The caption is the source of truth and every one of those changes edits it, so the cache has
+     * to follow: it is read before the network answers, and a row that still says "Photos/2024"
+     * would draw the file in the folder the user just moved it out of until something else forced
+     * a refetch. The head id is deliberately untouched - nothing was added or deleted, so the
+     * "same head, keep the page" check stays valid.
+     */
+    fun patchFiles(chatId: Long, patched: Map<Long, CachedFile>) {
+        if (patched.isEmpty()) return
+        runCatching {
+            val page = loadPage(chatId) ?: return
+            var changed = false
+            val next = page.files.map { file ->
+                val replacement = patched[file.messageId]
+                if (replacement == null) {
+                    file
+                } else {
+                    changed = true
+                    replacement
+                }
+            }
+            if (!changed) return
+            storePage(chatId, page.copy(files = next))
+        }.onFailure { SafeLog.w(TAG, "could not patch the cache for $chatId", it) }
+    }
+
     private fun drivesPath(): String = directory() + "/drives.json"
 
     private fun pagePath(chatId: Long): String = directory() + "/files-$chatId.json"

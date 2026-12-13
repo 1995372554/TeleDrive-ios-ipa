@@ -1619,6 +1619,23 @@ class IosAppFacade(
      *
      * Synchronous like [groups]: this reads the rows already in memory plus one small local file.
      */
+    /**
+     * Every folder in the drive, as full paths, in picker order.
+     *
+     * Built from the index rather than by walking [folderListing] level by level: a move has to
+     * offer folders that hold nothing yet, and those exist only in the index.
+     */
+    fun folderPaths(chatId: Long): List<String> {
+        val fromIndex = fileGroups.groups(chatId).map { normaliseFolder(it.path) }
+        val fromFiles = _files.value[chatId].orEmpty()
+            .filter { it.trashedAt == null }
+            .map { normaliseFolder(it.folderPath) }
+        return (fromIndex + fromFiles)
+            .filter { it.isNotEmpty() }
+            .distinct()
+            .sorted()
+    }
+
     fun folderListing(
         chatId: Long,
         path: String,
@@ -1734,13 +1751,102 @@ class IosAppFacade(
                     val rowPath = normaliseFolder(row.folderPath)
                     rowPath == folder || rowPath.startsWith("$folder/")
                 }
-                require(targets.isNotEmpty()) { "this folder holds no files" }
-                stampTrash(chatId, targets)
-                fileGroups.unpin(chatId, folder)
+                // An empty folder is still a folder: it can be trashed and restored as long as the
+                // local index remembers it, so this no longer refuses to act without files.
+                val stamp = stampTrash(chatId, targets)
+                fileGroups.trash(chatId, folder, stamp)
+                // Pinned folders beneath it go too, so restoring the parent brings the tree back
+                // instead of leaving orphaned empty folders behind.
+                fileGroups.groups(chatId)
+                    .map { normaliseFolder(it.path) }
+                    .filter { it.startsWith("$folder/") }
+                    .forEach { descendant -> fileGroups.trash(chatId, descendant, stamp) }
             }
             val message = result.exceptionOrNull()?.let { it.message ?: it::class.simpleName }
             deliver { onResult(message) }
         }
+    }
+
+    /**
+     * The folders in the trash, newest first, with what they still hold.
+     *
+     * A folder is only a path here, so the count is of the trashed rows whose folder is this one or
+     * beneath it: that is what "restore this folder" will actually bring back, and the trash screen
+     * needs the number before the restore to say so.
+     */
+    fun trashFolders(chatId: Long): List<TrashedFolderSnapshot> {
+        val trashedRows = _files.value[chatId].orEmpty().filter { it.trashedAt != null }
+        return fileGroups.trashedGroups(chatId).map { group ->
+            val prefix = normaliseFolder(group.path)
+            val inside = trashedRows.filter { row ->
+                val rowPath = normaliseFolder(row.folderPath)
+                rowPath == prefix || rowPath.startsWith("$prefix/")
+            }
+            TrashedFolderSnapshot(
+                chatId = chatId,
+                path = prefix,
+                name = group.displayName.ifEmpty { leafNameOf(prefix) },
+                trashedAt = group.trashedAt ?: 0L,
+                fileCount = inside.size,
+                sizeBytes = inside.sumOf { it.sizeBytes },
+            )
+        }
+    }
+
+    /**
+     * Brings a folder and everything under it back.
+     *
+     * One caption edit per file, then one publish: restoring a folder of forty files is forty
+     * edits and the list should change once, not forty times.
+     */
+    fun restoreFolder(chatId: Long, path: String, onResult: (String?) -> Unit) {
+        scope.launch {
+            val result = runCatching {
+                val folder = normaliseFolder(path)
+                require(folder.isNotEmpty()) { "the drive root has no row of its own" }
+                val rows = _files.value[chatId].orEmpty()
+                val targets = rows.filter { row ->
+                    row.trashedAt != null && normaliseFolder(row.folderPath).let { rowPath ->
+                        rowPath == folder || rowPath.startsWith("$folder/")
+                    }
+                }
+                rewriteTrash(chatId, targets, null)
+                trashIndex.restore(targets.map { it.messageId })
+                fileGroups.restore(chatId, folder)
+                fileGroups.trashedGroups(chatId)
+                    .map { normaliseFolder(it.path) }
+                    .filter { it.startsWith("$folder/") }
+                    .forEach { descendant -> fileGroups.restore(chatId, descendant) }
+                val ids = targets.map { it.messageId }.toSet()
+                publishFiles(
+                    chatId,
+                    rows.map { row -> if (row.messageId in ids) row.copy(trashedAt = null) else row },
+                )
+            }
+            val message = result.exceptionOrNull()?.let { it.message ?: it::class.simpleName }
+            deliver { onResult(message) }
+        }
+    }
+
+    /** Deletes a trashed folder for good, with everything that was trashed inside it. */
+    fun deleteFolderForever(chatId: Long, path: String, onResult: (String?) -> Unit) {
+        val folder = normaliseFolder(path)
+        val ids = _files.value[chatId].orEmpty()
+            .filter { row ->
+                row.trashedAt != null && normaliseFolder(row.folderPath).let { rowPath ->
+                    rowPath == folder || rowPath.startsWith("$folder/")
+                }
+            }
+            .map { it.messageId }
+        if (ids.isEmpty()) {
+            // Only the index knows this folder; drop it and answer, rather than reporting a
+            // failure for an empty folder that the user can see is empty.
+            fileGroups.unpin(chatId, folder)
+            deliver { onResult(null) }
+            return
+        }
+        deleteFromTrash(chatId, ids, onResult)
+        fileGroups.unpin(chatId, folder)
     }
 
     fun restoreFromTrash(chatId: Long, messageIds: List<Long>, onResult: (String?) -> Unit) {
@@ -1779,12 +1885,20 @@ class IosAppFacade(
     }
 
     fun emptyTrash(chatId: Long, onResult: (String?) -> Unit) {
-        val ids = _files.value[chatId].orEmpty().filter { it.trashedAt != null }.map { it.messageId }
-        if (ids.isEmpty()) {
+        val trashed = _files.value[chatId].orEmpty().filter { it.trashedAt != null }
+        val folders = fileGroups.trashedGroups(chatId)
+        if (trashed.isEmpty() && folders.isEmpty()) {
             deliver { onResult(null) }
             return
         }
-        deleteFromTrash(chatId, ids, onResult)
+        // An empty folder has no message to delete, so it only ever exists in the index; without
+        // this the screen would empty and the folders would come straight back on the next pass.
+        folders.forEach { fileGroups.unpin(chatId, it.path) }
+        if (trashed.isEmpty()) {
+            deliver { onResult(null) }
+            return
+        }
+        deleteFromTrash(chatId, trashed.map { it.messageId }, onResult)
     }
 
     /**
@@ -1839,7 +1953,7 @@ class IosAppFacade(
      * only the local index learns about that one, and it is trashed on this device alone. That limit
      * is real, and preferable to destroying a caption to hide it.
      */
-    private suspend fun stampTrash(chatId: Long, targets: List<FileSnapshot>) {
+    private suspend fun stampTrash(chatId: Long, targets: List<FileSnapshot>): Long {
         val stamp = currentTimeSeconds()
         rewriteTrash(chatId, targets, stamp)
         trashIndex.move(
@@ -1860,17 +1974,28 @@ class IosAppFacade(
                 if (row.messageId in ids) row.copy(trashedAt = stamp) else row
             },
         )
+        return stamp
     }
 
     private suspend fun rewriteTrash(chatId: Long, targets: List<FileSnapshot>, stamp: Long?) {
+        val captions = HashMap<Long, String>()
         targets.forEach { row ->
             val manifest = manifestOf(row.caption) ?: return@forEach
             val sealed = isSealedCaption(row.caption)
-            client.editCaption(
-                chatId,
-                row.messageId,
-                manifestCodec.encode(manifest.copy(trashedAt = stamp), sealed),
-            )
+            val caption = manifestCodec.encode(manifest.copy(trashedAt = stamp), sealed)
+            client.editCaption(chatId, row.messageId, caption)
+            captions[row.messageId] = caption
+        }
+        // The rows keep the caption the channel now carries. Without this the manifest read back on
+        // the next edit would be the pre-trash one, and a rename after a restore would silently
+        // re-apply the old trash stamp.
+        if (captions.isNotEmpty()) {
+            _files.value[chatId]?.let { rows ->
+                publishFiles(
+                    chatId,
+                    rows.map { row -> captions[row.messageId]?.let { row.copy(caption = it) } ?: row },
+                )
+            }
         }
     }
 
@@ -2348,6 +2473,214 @@ class IosAppFacade(
         deliver { onResult(null) }
     }
 
+    // ------------------------------------------------------------ renaming and moving
+    //
+    // Everything a file's place depends on - its name and its folder - lives in the manifest inside
+    // its caption. So a rename or a move is a caption edit, and it travels: Android and the desktop
+    // build read the same field, which is the only way a folder tree can be shared between clients
+    // without a server.
+
+    /**
+     * Renames one file.
+     *
+     * The extension is left alone when the user does not type one: a rename to "holiday" on a JPEG
+     * would otherwise produce a file no viewer recognises, which reads as a corrupt download.
+     */
+    fun renameFile(chatId: Long, messageId: Long, name: String, onResult: (String?) -> Unit) {
+        val typed = name.trim()
+        if (typed.isEmpty()) {
+            deliver { onResult("Enter a name.") }
+            return
+        }
+        val target = _files.value[chatId].orEmpty().firstOrNull { it.messageId == messageId }
+        if (target == null) {
+            deliver { onResult("That file is no longer in this drive.") }
+            return
+        }
+        val extension = target.fileName.substringAfterLast('.', "")
+        val complete = when {
+            typed.contains('.') -> typed
+            extension.isEmpty() -> typed
+            else -> "$typed.$extension"
+        }
+        scope.launch {
+            val result = runCatching { rewritePlacement(chatId, listOf(target), rename = { complete }) }
+            val message = result.exceptionOrNull()?.let { it.message ?: it::class.simpleName }
+            deliver { onResult(message) }
+        }
+    }
+
+    /**
+     * Moves files into [destinationPath].
+     *
+     * One destination for the whole selection, because the only move a file list offers is "put
+     * these where I am browsing" - a per-file target would need a picker per row.
+     */
+    fun moveFiles(
+        chatId: Long,
+        messageIds: List<Long>,
+        destinationPath: String,
+        onResult: (String?) -> Unit,
+    ) {
+        val destination = normaliseFolder(destinationPath)
+        val rows = _files.value[chatId].orEmpty()
+        val targets = messageIds.mapNotNull { id -> rows.firstOrNull { it.messageId == id } }
+        if (targets.isEmpty()) {
+            deliver { onResult("Nothing to move.") }
+            return
+        }
+        scope.launch {
+            val result = runCatching {
+                rewritePlacement(chatId, targets, relocate = { destination })
+            }
+            val message = result.exceptionOrNull()?.let { it.message ?: it::class.simpleName }
+            deliver { onResult(message) }
+        }
+    }
+
+    /**
+     * Renames a folder by rewriting every file beneath it.
+     *
+     * A folder is only a prefix on its files here, so this is the honest implementation: the new
+     * name is applied to every caption under the path, which means the other clients see the rename
+     * as well. The local display override is cleared, because keeping it would show the old name on
+     * top of the new path.
+     */
+    fun renameFolder(chatId: Long, path: String, name: String, onResult: (String?) -> Unit) {
+        val folder = normaliseFolder(path)
+        if (folder.isEmpty()) {
+            deliver { onResult("The drive root cannot be renamed.") }
+            return
+        }
+        val leaf = name.trim()
+        if (leaf.isEmpty() || leaf.contains('/')) {
+            deliver { onResult("Enter a name without a slash.") }
+            return
+        }
+        val parent = parentFolderOf(folder)
+        relocateFolder(chatId, folder, parent, leaf, onResult)
+    }
+
+    /**
+     * Moves a folder, and everything under it, into [destinationPath].
+     *
+     * [destinationPath] is the folder it should end up in, not the full new path: the leaf name is
+     * kept. Empty means the drive root.
+     */
+    fun moveFolder(chatId: Long, path: String, destinationPath: String, onResult: (String?) -> Unit) {
+        val folder = normaliseFolder(path)
+        if (folder.isEmpty()) {
+            deliver { onResult("The drive root cannot be moved.") }
+            return
+        }
+        val leaf = leafNameOf(folder)
+        val destination = normaliseFolder(destinationPath)
+        if (destination == folder || destination.startsWith("$folder/")) {
+            deliver { onResult("A folder cannot be moved inside itself.") }
+            return
+        }
+        relocateFolder(chatId, folder, destination, leaf, onResult)
+    }
+
+    /**
+     * The shared body of a rename and a move: the folder ends up at [destination]/[leafName].
+     *
+     * Both operations are the same edit - a different prefix on every file beneath the folder - so
+     * they share one implementation instead of two that would drift.
+     */
+    private fun relocateFolder(
+        chatId: Long,
+        folder: String,
+        destination: String,
+        leafName: String,
+        onResult: (String?) -> Unit,
+    ) {
+        val target = if (destination.isEmpty()) leafName else "$destination/$leafName"
+        if (target == folder) {
+            deliver { onResult(null) }
+            return
+        }
+        val rows = _files.value[chatId].orEmpty()
+        val targets = rows.filter { row ->
+            normaliseFolder(row.folderPath).let { it == folder || it.startsWith("$folder/") }
+        }
+        // A folder with no files has nothing to rewrite, but its index entry still has to move, and
+        // a folder the user can see must not answer "nothing happened".
+        if (targets.isEmpty() && !fileGroups.groups(chatId).any { normaliseFolder(it.path) == folder }) {
+            deliver { onResult("That folder no longer exists.") }
+            return
+        }
+        scope.launch {
+            val result = runCatching {
+                rewritePlacement(
+                    chatId,
+                    targets,
+                    relocate = { current ->
+                        val here = normaliseFolder(current)
+                        when {
+                            here == folder -> target
+                            here.startsWith("$folder/") -> target + here.removePrefix(folder)
+                            else -> here
+                        }
+                    },
+                )
+                // The local index follows the path, and the override goes with it: a folder that
+                // kept a display name pointing at a path that no longer exists would reappear
+                // under its old name the next time it is listed.
+                fileGroups.movePrefix(chatId, folder, target)
+                fileGroups.rename(chatId, target, "")
+            }
+            val message = result.exceptionOrNull()?.let { it.message ?: it::class.simpleName }
+            deliver { onResult(message) }
+        }
+    }
+
+    /**
+     * Rewrites the name and/or the folder of [targets] in their captions, then republishes them.
+     *
+     * A row with no manifest cannot be moved: its place in the drive was never written down, and
+     * inventing one from the current listing would make the file jump the moment another client
+     * rewrites it. Those rows are left alone rather than silently skipped from the result.
+     */
+    private suspend fun rewritePlacement(
+        chatId: Long,
+        targets: List<FileSnapshot>,
+        rename: (String) -> String = { it },
+        relocate: (String) -> String = { it },
+    ) {
+        val updated = HashMap<Long, FileSnapshot>()
+        targets.forEach { row ->
+            val manifest = manifestOf(row.caption) ?: return@forEach
+            val sealed = isSealedCaption(row.caption)
+            val next = manifest.copy(
+                name = rename(manifest.name).ifEmpty { manifest.name },
+                folderPath = normaliseFolder(relocate(manifest.folderPath)),
+            )
+            val caption = manifestCodec.encode(next, sealed)
+            client.editCaption(chatId, row.messageId, caption)
+            updated[row.messageId] = row.copy(
+                caption = caption,
+                fileName = next.name,
+                folderPath = next.folderPath,
+            )
+        }
+        if (updated.isEmpty()) return
+        val rows = _files.value[chatId].orEmpty()
+        publishFiles(chatId, rows.map { row -> updated[row.messageId] ?: row })
+        // The cached page is drawn before the network answers, so it has to follow the caption or
+        // the file would sit in the folder the user just moved it out of until the next refetch.
+        val page = cache.loadPage(chatId) ?: return
+        val patched = HashMap<Long, IosDriveCache.CachedFile>()
+        page.files.forEach { cached ->
+            val row = updated[cached.messageId] ?: return@forEach
+            patched[cached.messageId] = cached.copy(
+                fileName = row.fileName,
+                caption = row.caption,
+                folderPath = row.folderPath,
+            )
+        }
+        cache.patchFiles(chatId, patched)
+    }
     /**
      * Streams a download, reporting progress into [downloads] so the shell can observe it without
      * the caller having to keep a callback alive while the list scrolls.
@@ -3589,6 +3922,22 @@ data class TrashEntrySnapshot(
     val trashedAt: Long,
     val encrypted: Boolean,
     val locked: Boolean,
+)
+
+/**
+ * A folder the user put in the trash.
+ *
+ * Separate from [TrashEntrySnapshot] because a folder is not a message: it has no id of its own and
+ * nothing to open. What the screen needs is its path, when it was thrown away, and how much would
+ * come back with it - the last one counted over the trashed rows beneath it.
+ */
+data class TrashedFolderSnapshot(
+    val chatId: Long,
+    val path: String,
+    val name: String,
+    val trashedAt: Long,
+    val fileCount: Int,
+    val sizeBytes: Long,
 )
 
 /**

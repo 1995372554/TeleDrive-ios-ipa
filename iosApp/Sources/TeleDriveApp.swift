@@ -838,6 +838,119 @@ final class AppModel: ObservableObject {
         })
     }
 
+    // ------------------------------------------------------------ folders and placement
+
+    func folderPaths(chatId: Int64) -> [String] {
+        facade?.folderPaths(chatId: chatId) ?? []
+    }
+
+    func trashedFolders(chatId: Int64) -> [TrashedFolderSnapshot] {
+        facade?.trashFolders(chatId: chatId) ?? []
+    }
+
+    func restoreFolder(chatId: Int64, path: String, done: @escaping (String?) -> Void) {
+        guard let facade else {
+            done("TeleDrive is still starting up.")
+            return
+        }
+        facade.restoreFolder(chatId: chatId, path: path, onResult: { [weak self] message in
+            if let message { self?.lastError = message }
+            self?.refreshGroups(chatId: chatId)
+            done(message)
+        })
+    }
+
+    func deleteFolderForever(chatId: Int64, path: String, done: @escaping (String?) -> Void) {
+        guard let facade else {
+            done("TeleDrive is still starting up.")
+            return
+        }
+        facade.deleteFolderForever(chatId: chatId, path: path, onResult: { [weak self] message in
+            if let message { self?.lastError = message }
+            self?.refreshGroups(chatId: chatId)
+            self?.reloadSaved()
+            done(message)
+        })
+    }
+
+    func renameFile(
+        chatId: Int64,
+        messageId: Int64,
+        name: String,
+        done: @escaping (String?) -> Void
+    ) {
+        guard let facade else {
+            done("TeleDrive is still starting up.")
+            return
+        }
+        facade.renameFile(
+            chatId: chatId,
+            messageId: messageId,
+            name: name,
+            onResult: { [weak self] message in
+                if let message { self?.lastError = message }
+                done(message)
+            }
+        )
+    }
+
+    func moveFiles(
+        chatId: Int64,
+        messageIds: [Int64],
+        to path: String,
+        done: @escaping (String?) -> Void
+    ) {
+        guard let facade else {
+            done("TeleDrive is still starting up.")
+            return
+        }
+        let ids = messageIds.map { KotlinLong(value: $0) }
+        facade.moveFiles(
+            chatId: chatId,
+            messageIds: ids,
+            destinationPath: path,
+            onResult: { [weak self] message in
+                if let message { self?.lastError = message }
+                self?.refreshGroups(chatId: chatId)
+                done(message)
+            }
+        )
+    }
+
+    func renameFolder(chatId: Int64, path: String, name: String, done: @escaping (String?) -> Void) {
+        guard let facade else {
+            done("TeleDrive is still starting up.")
+            return
+        }
+        facade.renameFolder(
+            chatId: chatId,
+            path: path,
+            name: name,
+            onResult: { [weak self] message in
+                if let message { self?.lastError = message }
+                self?.refreshGroups(chatId: chatId)
+                done(message)
+            }
+        )
+    }
+
+    func moveFolder(chatId: Int64, path: String, to destination: String, done: @escaping (String?) -> Void) {
+        guard let facade else {
+            done("TeleDrive is still starting up.")
+            return
+        }
+        facade.moveFolder(
+            chatId: chatId,
+            path: path,
+            destinationPath: destination,
+            onResult: { [weak self] message in
+                if let message { self?.lastError = message }
+                self?.refreshGroups(chatId: chatId)
+                done(message)
+            }
+        )
+    }
+
     /// Single upload path. Both entry points end here, so the progress row, the error surface and
     /// the post-upload insertion cannot drift apart between them.
     ///

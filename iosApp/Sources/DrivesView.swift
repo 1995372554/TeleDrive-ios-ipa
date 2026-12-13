@@ -288,6 +288,8 @@ struct FilesView: View {
     @State private var pickedItem: PhotosPickerItem?
     @State private var confirmDelete: [FileSnapshot] = []
     @State private var showingConfirmDelete = false
+    /// A folder waiting for confirmation before it, and its files, go to the trash.
+    @State private var confirmFolderTrash: FolderSnapshot?
     /// Nil means "every file in the drive", which is how the first screen opens. A selected group
     /// filters the list instead of navigating, so the drive's other files stay one tap away.
     @State private var selectedGroup: String?
@@ -298,6 +300,15 @@ struct FilesView: View {
     /// longer on screen.
     @State private var renameFolderPath: String?
     @State private var renameText = ""
+    /// The file whose name is being edited, and the text in the field.
+    @State private var renameFileTarget: FileSnapshot?
+    @State private var renameFileText = ""
+    /// What is being moved - one files, several files, or a folder as a whole.
+    @State private var moveTargets: [FileSnapshot] = []
+    @State private var moveFolderPath: String?
+    /// The destination chosen in the picker; empty means the drive root.
+    @State private var moveDestination = ""
+    @State private var showingMovePicker = false
 
     /// Search text. Non-empty switches the list to a flat result list, because a hit buried under a
     /// collapsed branch is not an answer to what the user typed.
@@ -454,6 +465,20 @@ struct FilesView: View {
                 Button { openFile(file) } label: {
                     Label(isSaved(file) ? "打开" : "下载并打开",
                           systemImage: isSaved(file) ? "eye" : "arrow.down.circle")
+                }
+                Button {
+                    renameFileText = file.fileName
+                    renameFileTarget = file
+                } label: {
+                    Label("重命名", systemImage: "pencil")
+                }
+                Button {
+                    moveTargets = [file]
+                    moveFolderPath = nil
+                    moveDestination = file.folderPath
+                    showingMovePicker = true
+                } label: {
+                    Label("移动到…", systemImage: "folder")
                 }
                 Button(role: .destructive) {
                     confirmDelete = [file]
@@ -686,10 +711,22 @@ struct FilesView: View {
                                 } label: {
                                     Label("重命名", systemImage: "pencil")
                                 }
+                                Button {
+                                    moveTargets = []
+                                    moveFolderPath = folder.path
+                                    moveDestination = parentPath(of: folder.path)
+                                    showingMovePicker = true
+                                } label: {
+                                    Label("移动到…", systemImage: "folder")
+                                }
                                 Button(role: .destructive) {
-                                    model.trashFolder(chatId: drive.chatId, path: folder.path) { message in
-                                        if let message { model.lastError = message }
-                                        if folderPath == folder.path { folderPath = "" }
+                                    // A folder that holds files takes them with it, so this asks
+                                    // first even though the trash makes it recoverable: a list that
+                                    // vanishes on one tap reads as data loss until you find it again.
+                                    if folder.totalFileCount > 0 {
+                                        confirmFolderTrash = folder
+                                    } else {
+                                        trashFolder(folder.path)
                                     }
                                 } label: {
                                     Label("移到回收站", systemImage: "trash")
@@ -931,7 +968,12 @@ struct FilesView: View {
             TextField("分组名称", text: $newGroupName)
             Button("创建") {
                 let wanted = newGroupName.trimmingCharacters(in: .whitespacesAndNewlines)
-                model.createGroup(chatId: drive.chatId, path: wanted) { message in
+                guard !wanted.isEmpty else { return }
+                // The folder belongs where the user is standing. Passing the typed name alone was
+                // the bug that put a folder made inside "照片/2024" at the drive root: `createGroup`
+                // takes a full path, and the name is only the last segment of it.
+                let combined = folderPath.isEmpty ? wanted : folderPath + "/" + wanted
+                model.createGroup(chatId: drive.chatId, path: combined) { message in
                     if let message {
                         model.lastError = message
                         return
@@ -939,12 +981,12 @@ struct FilesView: View {
                     // Follow the path the facade actually stored, which is the normalised one:
                     // Kotlin collapses doubled and trailing separators, so selecting the raw text
                     // would filter the list to nothing and look like the files had vanished.
-                    if let stored = Self.normaliseGroupPath(wanted) { folderPath = stored }
+                    if let stored = Self.normaliseGroupPath(combined) { folderPath = stored }
                 }
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("用 / 分隔可以建子分组，例如“照片/2024”。分组保存在文件的描述里，其他端也能看到。")
+            Text("分组会建在当前目录 \(folderTitle) 下；用 / 分隔可以继续建子分组，例如“2024/夏天”。分组保存在文件的描述里，其他端也能看到。")
         }
         .alert("重命名分组", isPresented: Binding(
             get: { renameFolderPath != nil },
@@ -953,13 +995,26 @@ struct FilesView: View {
             TextField("分组名称", text: $renameText)
             Button("保存") {
                 guard let target = renameFolderPath else { return }
-                model.renameGroup(chatId: drive.chatId, path: target, name: renameText) { message in
-                    if let message { model.lastError = message }
+                let wanted = renameText.trimmingCharacters(in: .whitespacesAndNewlines)
+                renameFolderPath = nil
+                guard !wanted.isEmpty else { return }
+                let parent = parentPath(of: target)
+                let renamed = parent.isEmpty ? wanted : parent + "/" + wanted
+                model.renameFolder(chatId: drive.chatId, path: target, name: wanted) { message in
+                    if let message {
+                        model.lastError = message
+                        return
+                    }
+                    // The folder's path changed, so a view standing inside it must follow or it
+                    // would be listing a folder that no longer exists.
+                    if folderPath == target || folderPath.hasPrefix(target + "/") {
+                        folderPath = renamed + String(folderPath.dropFirst(target.count))
+                    }
                 }
             }
             Button("取消", role: .cancel) {}
         } message: {
-            Text("名称只在本机生效：改写频道里的每一条消息会让文件重新排序，所以其他设备仍显示原来的名称。")
+            Text("会改写这个分组下每个文件的描述，所以其他设备也会看到新名称。文件较多时需要一会儿。")
         }
         .confirmationDialog(
             deleteTitle,
@@ -977,6 +1032,117 @@ struct FilesView: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("文件会进入回收站，可以随时恢复；在回收站里再删除才会真正从频道里消失。")
+        }
+        .confirmationDialog(
+            folderTrashTitle,
+            isPresented: Binding(
+                get: { confirmFolderTrash != nil },
+                set: { if !$0 { confirmFolderTrash = nil } }
+            ),
+            titleVisibility: .visible
+        ) {
+            Button("移到回收站", role: .destructive) {
+                if let folder = confirmFolderTrash {
+                    trashFolder(folder.path)
+                }
+                confirmFolderTrash = nil
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("文件夹和里面的文件会一起进回收站，恢复时也一起回来。")
+        }
+        .alert("重命名文件", isPresented: Binding(
+            get: { renameFileTarget != nil },
+            set: { if !$0 { renameFileTarget = nil } }
+        )) {
+            TextField("文件名称", text: $renameFileText)
+            Button("保存") {
+                guard let target = renameFileTarget else { return }
+                let wanted = renameFileText.trimmingCharacters(in: .whitespacesAndNewlines)
+                renameFileTarget = nil
+                guard !wanted.isEmpty else { return }
+                model.renameFile(
+                    chatId: drive.chatId,
+                    messageId: target.messageId,
+                    name: wanted
+                ) { message in
+                    if let message { model.lastError = message }
+                }
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("名称写在文件的消息描述里，其他设备也会看到。没填扩展名时会保留原来的。")
+        }
+        .sheet(isPresented: $showingMovePicker) {
+            MoveDestinationPicker(
+                folders: movableFolders,
+                selection: moveDestination
+            ) { chosen in
+                showingMovePicker = false
+                commitMove(to: chosen)
+            }
+        }
+    }
+
+    private var folderTrashTitle: String {
+        guard let folder = confirmFolderTrash else { return "移到回收站？" }
+        return "把“\(folder.name)”和其中 \(folder.totalFileCount) 个文件移到回收站？"
+    }
+
+    /// Moves a folder, and everything under it, to the trash.
+    private func trashFolder(_ path: String) {
+        model.trashFolder(chatId: drive.chatId, path: path) { message in
+            if let message { model.lastError = message }
+            // Standing inside the folder that just left the listing would show an empty screen
+            // with no way back, so the view steps up to its parent.
+            if folderPath == path || folderPath.hasPrefix(path + "/") {
+                folderPath = parentPath(of: path)
+            }
+        }
+    }
+
+    private func parentPath(of path: String) -> String {
+        guard let cut = path.lastIndex(of: "/") else { return "" }
+        return String(path[path.startIndex..<cut])
+    }
+
+    private func nameOf(path: String) -> String {
+        guard let cut = path.lastIndex(of: "/") else { return path }
+        return String(path[path.index(after: cut)...])
+    }
+
+    /// The folders a move may target: everything except the folder being moved and its subtree,
+    /// which [IosAppFacade.moveFolder] would refuse anyway - offering it would be offering a failure.
+    private var movableFolders: [String] {
+        let blocked = moveFolderPath?.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return model.folderPaths(chatId: drive.chatId).filter { path in
+            guard let blocked, !blocked.isEmpty else { return true }
+            return path != blocked && !path.hasPrefix(blocked + "/")
+        }
+    }
+
+    private func commitMove(to destination: String) {
+        if let path = moveFolderPath {
+            let leaf = nameOf(path: path)
+            model.moveFolder(chatId: drive.chatId, path: path, to: destination) { message in
+                if let message {
+                    model.lastError = message
+                    return
+                }
+                // Following the folder that moved keeps the user where they were standing.
+                if folderPath == path || folderPath.hasPrefix(path + "/") {
+                    let moved = destination.isEmpty ? leaf : destination + "/" + leaf
+                    folderPath = moved + String(folderPath.dropFirst(path.count))
+                }
+            }
+            moveFolderPath = nil
+            return
+        }
+        guard !moveTargets.isEmpty else { return }
+        let ids = moveTargets.map { $0.messageId }
+        moveTargets = []
+        model.moveFiles(chatId: drive.chatId, messageIds: ids, to: destination) { message in
+            if let message { model.lastError = message }
         }
     }
 
