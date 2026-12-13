@@ -1226,7 +1226,9 @@ private struct FileDetailView: View {
         // The saved copy travels with the row now, so a file downloaded in an earlier launch still
         // opens here: the live download map only knows about transfers of this session.
         if let path = file.localPath, !path.isEmpty { return path }
-        model.downloads.first {
+        // Explicit `return`: with a statement above it, a trailing expression is not implicitly
+        // returned, and the getter would quietly hand back nil however the download ended.
+        return model.downloads.first {
             $0.remoteFileId == file.remoteFileId && $0.isCompleted && !$0.localPath.isEmpty
         }?.localPath
     }

@@ -419,17 +419,27 @@ final class AppModel: ObservableObject {
     }
 
     func deleteSaved(_ file: SavedFile, done: @escaping (String?) -> Void) {
-        facade?.deleteSavedFile(remoteFileId: file.remoteFileId) { [weak self] message in
+        // A missing facade is answered rather than swallowed: a caller waiting on this closure is
+        // usually holding a spinner up, and a callback that never runs looks like a hung app.
+        guard let facade else {
+            done("应用还没准备好，请稍后重试。")
+            return
+        }
+        facade.deleteSavedFile(remoteFileId: file.remoteFileId) { [weak self] message in
             self?.reloadSaved()
-            done?(message)
+            done(message)
         }
     }
 
     func clearSaved(done: @escaping (String?) -> Void) {
-        facade?.clearSavedFiles(onResult: { [weak self] message in
+        guard let facade else {
+            done("应用还没准备好，请稍后重试。")
+            return
+        }
+        facade.clearSavedFiles { [weak self] message in
             self?.reloadSaved()
-            done?(message)
-        })
+            done(message)
+        }
     }
 
     func reloadUploadHistory() {
@@ -437,9 +447,13 @@ final class AppModel: ObservableObject {
     }
 
     func retryRecorded(_ record: UploadRecord, done: @escaping (String?) -> Void) {
-        facade?.retryRecordedUpload(localId: record.localId) { [weak self] message in
+        guard let facade else {
+            done("应用还没准备好，请稍后重试。")
+            return
+        }
+        facade.retryRecordedUpload(localId: record.localId) { [weak self] message in
             self?.reloadUploadHistory()
-            done?(message)
+            done(message)
         }
     }
 
@@ -449,21 +463,29 @@ final class AppModel: ObservableObject {
     }
 
     func clearUploadHistory(done: @escaping (String?) -> Void) {
-        facade?.clearUploadHistory(onResult: { [weak self] message in
+        guard let facade else {
+            done("应用还没准备好，请稍后重试。")
+            return
+        }
+        facade.clearUploadHistory { [weak self] message in
             self?.reloadUploadHistory()
-            done?(message)
-        })
+            done(message)
+        }
     }
 
     /// Forgets every cached listing. Saved files stay: this is about what the channel holds.
     func clearCachedListings(done: @escaping () -> Void) {
-        facade?.clearCachedListings(onResult: { [weak self] _ in
-            guard let self else { done?() ; return }
+        guard let facade else {
+            done()
+            return
+        }
+        facade.clearCachedListings { [weak self] _ in
+            guard let self else { done(); return }
             self.cacheStates = [:]
             self.nextFromByChat = [:]
             self.reloadSaved()
-            done?()
-        })
+            done()
+        }
     }
 
     /// Telegram's own preview for a file. Returns nil for anything without one.
