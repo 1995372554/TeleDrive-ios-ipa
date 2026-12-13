@@ -1393,7 +1393,7 @@ private struct FileRow: View {
         // second request for the same file would only cost a round trip.
         // Keyed on the local copy too: when a download lands the row comes back with a path, and
         // the preview has to be rebuilt from it - otherwise a downloaded file keeps its icon.
-        .task(id: "\(file.localPath)#\(model.previewRevision)") {
+        .task(id: "\(file.localPath ?? "")#\(model.previewRevision)") {
             guard thumbnail == nil, file.wantsThumbnail else { return }
             model.thumbnail(for: file) { data in
                 if let data, let image = UIImage(data: data) {

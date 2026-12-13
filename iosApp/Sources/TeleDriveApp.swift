@@ -507,7 +507,8 @@ final class AppModel: ObservableObject {
     /// preview before anyone downloads it. TDLib's own preview is the last answer, and it is the
     /// right one for a file uploaded from another device.
     func thumbnail(for file: FileSnapshot, done: @escaping (Data?) -> Void) {
-        if !file.localPath.isEmpty, let data = Self.previewData(path: file.localPath) {
+        // `localPath` is optional on the Kotlin side: null means "never downloaded here".
+        if let path = file.localPath, !path.isEmpty, let data = Self.previewData(path: path) {
             done(data)
             return
         }

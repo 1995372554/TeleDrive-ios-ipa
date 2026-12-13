@@ -3387,6 +3387,39 @@ class IosAppFacade(
     private fun isLockedCaption(caption: String): Boolean = manifestCodec.isLocked(caption)
 
     /**
+     * Rebuilds a row from the cached copy, preferring the manifest inside the caption.
+     *
+     * The cached row was written from the *document*, so for a sealed file its name is the container
+     * (`<id>.tde`) and its type is `application/octet-stream`. Drawing that on a cold start is why an
+     * encrypted file looked wrong until "重新扫描频道" refetched it and the network path rebuilt the row
+     * from the manifest. The caption is cached too, so the same reconstruction is possible offline -
+     * there is no need to wait for the network to know what the file is called.
+     */
+    private fun IosDriveCache.CachedFile.toSnapshot(chatId: Long): FileSnapshot {
+        val manifest = manifestOf(caption)
+        val name = manifest?.name ?: fileName.removeSuffix(SEALED_SUFFIX)
+        val sealed = encrypted || isSealedCaption(caption)
+        return FileSnapshot(
+            chatId = chatId,
+            messageId = messageId,
+            remoteFileId = remoteFileId,
+            fileName = name,
+            // A sealed row's MIME is the container's, which says nothing about the file: take the
+            // manifest's, and fall back to the extension of the name we just recovered.
+            mimeType = manifest?.mimeType ?: if (sealed) mimeTypeOf(name) else mimeType,
+            sizeBytes = manifest?.sizeBytes ?: sizeBytes,
+            caption = caption,
+            dateSeconds = dateSeconds,
+            encrypted = sealed,
+            // Whether a key is present is a live question, so it is asked now rather than cached.
+            locked = manifest == null && isLockedCaption(caption),
+            folderPath = manifest?.folderPath ?: folderPath,
+            folderId = manifest?.folderId,
+            trashedAt = manifest?.trashedAt,
+        )
+    }
+
+    /**
      * Turns a Telegram message into a list row, preferring the manifest over the document.
      *
      * Everything that differs between a plain and a sealed upload is reconciled here so the rest of
@@ -4113,39 +4146,6 @@ private fun StorageChannel.toSnapshot() = DriveSnapshot(
     documentCount = documentCount,
     photoPath = photoPath.orEmpty()
 )
-
-/**
- * Rebuilds a row from the cached copy, preferring the manifest inside the caption.
- *
- * The cached row was written from the *document*, so for a sealed file its name is the container
- * (`<id>.tde`) and its type is `application/octet-stream`. Drawing that on a cold start is why an
- * encrypted file looked wrong until "重新扫描频道" refetched it and the network path rebuilt the row
- * from the manifest. The caption is cached too, so the same reconstruction is possible offline -
- * there is no need to wait for the network to know what the file is called.
- */
-private fun IosDriveCache.CachedFile.toSnapshot(chatId: Long): FileSnapshot {
-    val manifest = manifestOf(caption)
-    val name = manifest?.name ?: fileName.removeSuffix(SEALED_SUFFIX)
-    val sealed = encrypted || isSealedCaption(caption)
-    return FileSnapshot(
-        chatId = chatId,
-        messageId = messageId,
-        remoteFileId = remoteFileId,
-        fileName = name,
-        // A sealed row's MIME is the container's, which says nothing about the file: take the
-        // manifest's, and fall back to the extension of the name we just recovered.
-        mimeType = manifest?.mimeType ?: if (sealed) mimeTypeOf(name) else mimeType,
-        sizeBytes = manifest?.sizeBytes ?: sizeBytes,
-        caption = caption,
-        dateSeconds = dateSeconds,
-        encrypted = sealed,
-        // Whether a key is present is a live question, so it is asked now rather than cached.
-        locked = manifest == null && isLockedCaption(caption),
-        folderPath = manifest?.folderPath ?: folderPath,
-        folderId = manifest?.folderId,
-        trashedAt = manifest?.trashedAt,
-    )
-}
 
 /**
  * Caches a document, recording whether its bytes are sealed.
