@@ -1,4 +1,5 @@
 import SwiftUI
+import Shared
 
 /// The trash, as the desktop build has it: a file moves here instead of vanishing, it can be put
 /// back, and the channel only loses it when it is deleted from this screen.

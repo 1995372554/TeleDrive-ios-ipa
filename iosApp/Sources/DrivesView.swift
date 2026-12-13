@@ -486,6 +486,15 @@ struct FilesView: View {
             : "全部文件"
     }
 
+    /// The header count. Pulled out of the view body because a ternary between an Int32 cast and an
+    /// array count inside a Text interpolation is the kind of expression the type-checker gives up on.
+    private var countLabel: String {
+        if searchText.isEmpty {
+            return "\(Int(listing.totalFileCount))"
+        }
+        return "\(visibleFiles.count)"
+    }
+
     /// The breadcrumb, drawn as one row inside the list so it scrolls with the content and cannot be
     /// pushed off screen by the search bar.
     private var breadcrumbRow: some View {
@@ -658,9 +667,7 @@ struct FilesView: View {
                                 .font(.caption2)
                                 .foregroundStyle(.secondary)
                         }
-                        Text(searchText.isEmpty
-                             ? "\(Int(listing.totalFileCount))"
-                             : "\(visibleFiles.count)")
+                        Text(countLabel)
                             .font(.footnote)
                             .foregroundStyle(.secondary)
                     }

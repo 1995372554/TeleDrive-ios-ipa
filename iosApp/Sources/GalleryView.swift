@@ -1,4 +1,5 @@
 import SwiftUI
+import Shared
 
 /// The gallery, matching the desktop tabs: everything, photos, videos - newest first, grouped by the
 /// day the file was sent.
