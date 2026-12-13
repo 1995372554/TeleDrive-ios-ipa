@@ -178,3 +178,16 @@ jobs:
           name: TeleDrive-unsigned-ipa
           path: TeleDrive-unsigned.ipa
           if-no-files-found: error
+
+      # The artifact above needs a GitHub login to download; a release asset does not. That is the
+      # only reason this step exists: the IPA is handed to a phone that is not signed in to GitHub,
+      # and the tag carries the build number so two builds never overwrite each other.
+      - name: Publish the ipa as a release asset
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="ipa-${GITHUB_RUN_NUMBER}"
+          gh release create "$TAG" TeleDrive-unsigned.ipa \
+            --title "unsigned ipa ${GITHUB_RUN_NUMBER}" \
+            --notes "Unsigned TeleDrive IPA built from ${GITHUB_SHA}." \
+            --repo "$GITHUB_REPOSITORY"
