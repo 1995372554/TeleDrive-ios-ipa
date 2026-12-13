@@ -168,3 +168,18 @@ extension Bundle {
         return "\(short) (\(build))"
     }
 }
+
+extension Data {
+    /// The Kotlin/Native spelling of these bytes.
+    ///
+    /// A `ByteArray` crosses the bridge as `KotlinByteArray`, which has an index-based setter and no
+    /// initialiser from `Data`, so the copy is explicit. Values are compared as bit patterns
+    /// because Swift's `UInt8` and Kotlin's `Byte` are signed differently but hold the same octet.
+    func kotlinByteArray() -> KotlinByteArray {
+        let array = KotlinByteArray(size: Int32(count))
+        for (index, byte) in enumerated() {
+            array.set(index: Int32(index), value: Int8(bitPattern: byte))
+        }
+        return array
+    }
+}

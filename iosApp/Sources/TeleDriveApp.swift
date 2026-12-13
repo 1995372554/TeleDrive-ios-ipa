@@ -1,7 +1,6 @@
 import SwiftUI
 import Shared
 import AVFoundation
-import PhotosUI
 import UniformTypeIdentifiers
 import UIKit
 
@@ -56,6 +55,13 @@ final class AppModel: ObservableObject {
     /// completion handler across a rebuild, so the value is mirrored here.
     @Published var nextFromByChat: [Int64: Int64] = [:]
     @Published var lastError: String?
+
+    /// Bumped whenever a preview becomes available for a file that is already on screen.
+    ///
+    /// The rows key their thumbnail task on it: a preview made after the upload lands has nothing
+    /// else to announce it - the row's identity and its local path are both unchanged - so without
+    /// this an uploaded photo would sit there with an icon until the next launch.
+    @Published var previewRevision = 0
     @Published var lastSavedPath: String?
     /// File names this device has just sent, per drive.
     ///
@@ -492,16 +498,60 @@ final class AppModel: ObservableObject {
     ///
     /// Kotlin hands back base64 text, not bytes: a `KotlinByteArray` cannot be read from Swift
     /// without a subscript spelling that only fails at build time.
-    func thumbnail(chatId: Int64,
-                   messageId: Int64,
-                   done: @escaping (Data?) -> Void) {
-        facade?.loadThumbnail(chatId: chatId, messageId: messageId) { encoded, _ in
+    /// A preview for one row, cheapest answer first.
+    ///
+    /// The copy on this device comes first: for a sealed file it is the only plaintext on the
+    /// phone, and after a download it is already decoded, so the row updates the moment the
+    /// download finishes instead of waiting for Telegram to produce a preview of a container it
+    /// cannot read. Then the thumbnail this app made for the file, which is what gives an upload a
+    /// preview before anyone downloads it. TDLib's own preview is the last answer, and it is the
+    /// right one for a file uploaded from another device.
+    func thumbnail(for file: FileSnapshot, done: @escaping (Data?) -> Void) {
+        if !file.localPath.isEmpty, let data = Self.previewData(path: file.localPath) {
+            done(data)
+            return
+        }
+        facade?.loadThumbnail(chatId: file.chatId, messageId: file.messageId) { encoded, _ in
             guard let encoded, let data = Data(base64Encoded: encoded), !data.isEmpty else {
                 done(nil)
                 return
             }
             done(data)
         }
+    }
+
+    /// Keeps a preview for the file that was just uploaded.
+    ///
+    /// Called when an upload lands: the source file is still on this device, so the row can show
+    /// what it looks like without the file being downloaded back, and without Telegram having to
+    /// generate a preview for it - which it will not do for a container.
+    func rememberPreview(localId: String, sourcePath: String) {
+        guard let upload = uploads.first(where: { $0.localId == localId }),
+              !upload.remoteFileId.isEmpty,
+              let data = Self.previewData(path: sourcePath) else {
+            return
+        }
+        facade?.storeThumbnail(remoteFileId: upload.remoteFileId, data: data.kotlinByteArray())
+        previewRevision &+= 1
+    }
+
+    /// Downscales an image on disk into a small JPEG, or nil when the file is not an image.
+    ///
+    /// Video frames are not attempted here: an uploaded video shows its own icon until Telegram
+    /// produces a preview, which is better than a black first frame that reads as a broken file.
+    static func previewData(path: String, maxSide: CGFloat = 400) -> Data? {
+        guard let image = UIImage(contentsOfFile: path), image.size.width > 0, image.size.height > 0 else {
+            return nil
+        }
+        let longest = max(image.size.width, image.size.height)
+        let scale = longest > maxSide ? maxSide / longest : 1
+        let size = CGSize(width: (image.size.width * scale).rounded(),
+                          height: (image.size.height * scale).rounded())
+        let renderer = UIGraphicsImageRenderer(size: size)
+        let small = renderer.image { _ in
+            image.draw(in: CGRect(origin: .zero, size: size))
+        }
+        return small.jpegData(compressionQuality: 0.8)
     }
 
     /// Deletes files from a drive. The caller has already confirmed; this does not ask again.
@@ -594,60 +644,6 @@ final class AppModel: ObservableObject {
                       done: done)
     }
 
-    /// Uploads an item picked from the photo library.
-    ///
-    /// Photos and videos live in the library and are not files on disk, which is why a
-    /// `fileImporter` cannot see them at all - it opens the Files browser and nothing else. The
-    /// picker hands over the bytes instead, and the item's own UTType decides the media kind.
-    func upload(picked item: PhotosPickerItem, to drive: DriveSnapshot, folderPath: String = "", done: @escaping (String?) -> Void) {
-        Task { @MainActor in
-            do {
-                guard let data = try await item.loadTransferable(type: Data.self) else {
-                    done("无法读取所选的照片或视频。")
-                    return
-                }
-                let type = item.supportedContentTypes.first
-                let isVideo = type?.conforms(to: .movie) ?? false
-                var ext = type?.preferredFilenameExtension ?? (isVideo ? "mov" : "jpg")
-                var mime = type?.preferredMIMEType ?? (isVideo ? "video/quicktime" : "image/jpeg")
-                var payload = data
-
-                // iPhones capture HEIC by default, and Telegram's photo pipeline only takes JPEG:
-                // a HEIC sent as `inputMessagePhoto` is rejected or silently demoted, so the user
-                // sees an upload that never lands. Re-encode any non-JPEG still image to JPEG here,
-                // where UIKit can decode it, and let the bytes drive the name and MIME type.
-                if !isVideo && mime != "image/jpeg" {
-                    if let image = UIImage(data: data),
-                       let jpeg = image.jpegData(compressionQuality: 0.92) {
-                        payload = jpeg
-                        ext = "jpg"
-                        mime = "image/jpeg"
-                    }
-                }
-
-                // A stable, descriptive name: Telegram shows the file name in the drive list, and
-                // a UUID would tell the user nothing.
-                let stamp = Int(Date().timeIntervalSince1970)
-                let name = (isVideo ? "VID" : "IMG") + "_\(stamp)." + ext
-                let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
-                try payload.write(to: url)
-
-                let size = await Self.measure(url: url, data: payload, isVideo: isVideo)
-                sendUpload(localPath: url.path,
-                           fileName: name,
-                           mimeType: mime,
-                           width: size.width,
-                           height: size.height,
-                           duration: size.duration,
-                           to: drive,
-                           folderPath: folderPath,
-                           done: done)
-            } catch {
-                done(error.localizedDescription)
-            }
-        }
-    }
-
     /// Decodes just enough to tell Telegram the pixel size and video length. Zero means unknown;
     /// Telegram accepts that and fills it in server-side.
     private static func measure(url: URL,
@@ -691,15 +687,21 @@ final class AppModel: ObservableObject {
             done(error.localizedDescription)
             return
         }
-        sendUpload(localPath: copyURL.path,
-                   fileName: fileName,
-                   mimeType: mimeType,
-                   width: 0,
-                   height: 0,
-                   duration: 0,
-                   to: drive,
-                   folderPath: folderPath,
-                   done: done)
+        // Measured from the copy that is actually being sent: Telegram uses these numbers to size
+        // the preview box, and a video that claims no dimensions arrives as a stub.
+        let isVideo = mimeType.hasPrefix("video/")
+        Task { @MainActor in
+            let size = await Self.measure(url: copyURL, data: Data(), isVideo: isVideo)
+            sendUpload(localPath: copyURL.path,
+                       fileName: fileName,
+                       mimeType: mimeType,
+                       width: size.width,
+                       height: size.height,
+                       duration: size.duration,
+                       to: drive,
+                       folderPath: folderPath,
+                       done: done)
+        }
     }
 
     // MARK: - Groups
@@ -990,6 +992,9 @@ final class AppModel: ObservableObject {
                     // The count beside the drive name is now one too low. Only this drive is asked
                     // for: `refreshDrives()` would rescan the whole account on every upload.
                     self?.recountDrive(drive.chatId)
+                    // The source is still here, so the row gets a preview now rather than after a
+                    // download nobody wants to do twice.
+                    self?.rememberPreview(localId: localId, sourcePath: localPath)
                 }
                 done(message)
             }

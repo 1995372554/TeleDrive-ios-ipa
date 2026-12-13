@@ -1,6 +1,5 @@
 import SwiftUI
 import Shared
-import PhotosUI
 import UIKit
 
 struct DrivesView: View {
@@ -284,8 +283,6 @@ struct FilesView: View {
     @State private var nextFrom: Int64 = 0
     @State private var loading = false
     @State private var showingImporter = false
-    @State private var pickingPhoto = false
-    @State private var pickedItem: PhotosPickerItem?
     @State private var confirmDelete: [FileSnapshot] = []
     @State private var showingConfirmDelete = false
     /// A folder waiting for confirmation before it, and its files, go to the trash.
@@ -309,6 +306,9 @@ struct FilesView: View {
     /// The destination chosen in the picker; empty means the drive root.
     @State private var moveDestination = ""
     @State private var showingMovePicker = false
+    /// Where the user chose to move to, held until they confirm it.
+    @State private var pendingMoveDestination: String?
+    @State private var showingMoveConfirm = false
 
     /// Search text. Non-empty switches the list to a flat result list, because a hit buried under a
     /// collapsed branch is not an answer to what the user typed.
@@ -873,32 +873,15 @@ struct FilesView: View {
                 }
             }
             ToolbarItem(placement: .primaryAction) {
-                // Two entry points on purpose. A single `fileImporter` can only ever open the
-                // Files browser: photo-library items are not files, so the album was unreachable
-                // no matter what content types were allowed.
+                // Uploads come only from the Files app. The photo library entry is gone on
+                // purpose: an album item has no filename and no folder, so it always arrived as
+                // "image.jpg" at the root of the drive, which is not what a file browser should do.
                 //
                 // The menu itself stays enabled while an upload runs: creating a group uploads
                 // nothing, and the group list's own button lives in a header that is hidden until
                 // the first group exists - so disabling the whole menu would leave a fresh drive
                 // with no way to create one.
                 Menu {
-                    Button {
-                        showingGallery = true
-                    } label: {
-                        Label("图库", systemImage: "photo.stack")
-                    }
-                    Button {
-                        showingTrash = true
-                    } label: {
-                        Label("回收站", systemImage: "trash")
-                    }
-                    Divider()
-                    Button {
-                        pickingPhoto = true
-                    } label: {
-                        Label("照片或视频", systemImage: "photo.on.rectangle")
-                    }
-                    .disabled(model.uploadInProgress)
                     Button {
                         showingImporter = true
                     } label: {
@@ -916,17 +899,25 @@ struct FilesView: View {
                     Image(systemName: "plus")
                 }
             }
-        }
-        .photosPicker(
-            isPresented: $pickingPhoto,
-            selection: $pickedItem,
-            matching: .any(of: [.images, .videos]),
-            photoLibrary: .shared()
-        )
-        .onChange(of: pickedItem) { item in
-            guard let item else { return }
-            pickedItem = nil
-            model.upload(picked: item, to: drive, folderPath: folderPath) { _ in }
+            // Gallery and trash are their own buttons rather than entries in a menu: both are
+            // places you go to look at things, and one tap is the difference between a place and a
+            // hidden command.
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button {
+                    showingGallery = true
+                } label: {
+                    Image(systemName: "photo.stack")
+                }
+                .accessibilityLabel("图库")
+            }
+            ToolbarItem(placement: .navigationBarTrailing) {
+                Button {
+                    showingTrash = true
+                } label: {
+                    Image(systemName: "trash")
+                }
+                .accessibilityLabel("回收站")
+            }
         }
         .fileImporter(
             isPresented: $showingImporter,
@@ -1079,9 +1070,42 @@ struct FilesView: View {
                 selection: moveDestination
             ) { chosen in
                 showingMovePicker = false
-                commitMove(to: chosen)
+                // Picking a place is not the same as agreeing to go there: a move rewrites the
+                // caption on the channel, so every other device sees it and the old placement is
+                // gone. The destination is held here until the user confirms it.
+                pendingMoveDestination = chosen
+                showingMoveConfirm = true
             }
         }
+        .confirmationDialog(moveConfirmTitle, isPresented: $showingMoveConfirm, titleVisibility: .visible) {
+            Button("移动") {
+                if let destination = pendingMoveDestination {
+                    commitMove(to: destination)
+                }
+                pendingMoveDestination = nil
+            }
+            Button("取消", role: .cancel) {
+                pendingMoveDestination = nil
+                moveFolderPath = nil
+                moveTargets = []
+            }
+        } message: {
+            Text("移动会改写文件的消息描述，其他设备也会看到。")
+        }
+    }
+
+    /// Names the thing being moved and where it is going, because "移动？" alone leaves the user
+    /// re-reading the picker they just dismissed.
+    private var moveConfirmTitle: String {
+        let chosen = pendingMoveDestination ?? ""
+        let place = chosen.isEmpty ? "驱动器根目录" : "“\(nameOf(path: chosen))”"
+        if let folder = moveFolderPath {
+            return "把文件夹“\(nameOf(path: folder))”移动到\(place)？"
+        }
+        if moveTargets.count == 1, let only = moveTargets.first {
+            return "把“\(only.fileName)”移动到\(place)？"
+        }
+        return "把 \(moveTargets.count) 个文件移动到\(place)？"
     }
 
     private var folderTrashTitle: String {
@@ -1367,9 +1391,11 @@ private struct FileRow: View {
         }
         // Asked for once per row and kept, because TDLib caches the generated preview itself; a
         // second request for the same file would only cost a round trip.
-        .task {
+        // Keyed on the local copy too: when a download lands the row comes back with a path, and
+        // the preview has to be rebuilt from it - otherwise a downloaded file keeps its icon.
+        .task(id: "\(file.localPath)#\(model.previewRevision)") {
             guard thumbnail == nil, file.wantsThumbnail else { return }
-            model.thumbnail(chatId: file.chatId, messageId: file.messageId) { data in
+            model.thumbnail(for: file) { data in
                 if let data, let image = UIImage(data: data) {
                     thumbnail = image
                 }
@@ -1496,7 +1522,7 @@ private struct FileTile: View {
         .task {
             guard thumbnail == nil, file.wantsThumbnail else { return }
             // Same request the row makes, and TDLib serves the second one from its own cache.
-            model.thumbnail(chatId: file.chatId, messageId: file.messageId) { data in
+            model.thumbnail(for: file) { data in
                 if let data, let image = UIImage(data: data) {
                     thumbnail = image
                 }

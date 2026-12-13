@@ -272,9 +272,11 @@ private struct GalleryTile: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
-        .task(id: file.messageId) {
+        // Keyed on the local copy as well as the id: a download finishing republishes the row with
+        // a path, and the preview only appears if this task runs again for that change.
+        .task(id: "\(file.messageId)|\(file.localPath)|\(model.previewRevision)") {
             guard thumbnail == nil, file.wantsThumbnail else { return }
-            model.thumbnail(chatId: file.chatId, messageId: file.messageId) { data in
+            model.thumbnail(for: file) { data in
                 guard let data, let image = UIImage(data: data) else { return }
                 thumbnail = image
             }

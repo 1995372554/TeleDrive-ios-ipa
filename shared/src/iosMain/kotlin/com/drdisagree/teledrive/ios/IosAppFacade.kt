@@ -3252,13 +3252,52 @@ class IosAppFacade(
      * `NSString` and decodes with `Data(base64Encoded:)`.
      */
     fun loadThumbnail(chatId: Long, messageId: Long, onResult: (String?, String?) -> Unit) {
+        val remoteFileId = _files.value[chatId].orEmpty()
+            .firstOrNull { it.messageId == messageId }
+            ?.remoteFileId
         scope.launch {
+            // A thumbnail this app made itself wins over TDLib's, because TDLib has none for the
+            // two cases that matter here: a sealed file (its bytes are a container, not an image)
+            // and a file this app uploaded (Telegram generates the preview server-side, which takes
+            // a round trip and never arrives for an octet-stream). The copy was written when the
+            // upload finished, so an upload shows a preview without ever being downloaded.
+            if (remoteFileId != null) {
+                thumbnailBytes(remoteFileId)?.let { stored ->
+                    deliver { onResult(stored.base64Encode(), null) }
+                    return@launch
+                }
+            }
             val result = runCatching { client.fetchThumbnail(chatId, messageId) }
             val encoded = result.getOrNull()?.takeIf { it.isNotEmpty() }?.base64Encode()
             val message = result.exceptionOrNull()?.let { it.message ?: it::class.simpleName }
             deliver { onResult(encoded, message) }
         }
     }
+
+    /**
+     * Keeps a small preview for [remoteFileId], overwriting any earlier one.
+     *
+     * Written by the shell, which is the only side that can decode an image or pull a frame out of
+     * a video. Kept beside the drive's other local state and keyed by the remote id, so the copy
+     * survives a relaunch and still answers for a file this device never downloaded.
+     */
+    fun storeThumbnail(remoteFileId: String, data: ByteArray) {
+        if (remoteFileId.isBlank() || data.isEmpty()) return
+        runCatching {
+            val directory = directories.thumbnails
+            makeDirectory(directory)
+            writeBytes("$directory/${thumbnailFileName(remoteFileId)}", data)
+        }.onFailure { SafeLog.w(TAG, "could not store a thumbnail", it) }
+    }
+
+    private fun thumbnailBytes(remoteFileId: String): ByteArray? {
+        val path = "${directories.thumbnails}/${thumbnailFileName(remoteFileId)}"
+        val bytes = readBytes(path) ?: return null
+        return bytes.takeIf { it.isNotEmpty() }
+    }
+
+    private fun thumbnailFileName(remoteFileId: String): String =
+        remoteFileId.filter { it.isLetterOrDigit() || it == '_' || it == '-' } + ".thumb"
 
     /**
      * Deletes files from a drive.
@@ -4075,22 +4114,38 @@ private fun StorageChannel.toSnapshot() = DriveSnapshot(
     photoPath = photoPath.orEmpty()
 )
 
-private fun IosDriveCache.CachedFile.toSnapshot(chatId: Long) = FileSnapshot(
-    chatId = chatId,
-    messageId = messageId,
-    remoteFileId = remoteFileId,
-    fileName = fileName,
-    mimeType = mimeType,
-    sizeBytes = sizeBytes,
-    caption = caption,
-    dateSeconds = dateSeconds,
-    encrypted = encrypted,
-    // The cache cannot answer this: whether a key is present NOW is a live question, and a cached
-    // "locked" would stay wrong after the user restores their backup. The shell re-derives it from
-    // the caption on the network answer that always follows a cache hit.
-    locked = false,
-    folderPath = folderPath,
-)
+/**
+ * Rebuilds a row from the cached copy, preferring the manifest inside the caption.
+ *
+ * The cached row was written from the *document*, so for a sealed file its name is the container
+ * (`<id>.tde`) and its type is `application/octet-stream`. Drawing that on a cold start is why an
+ * encrypted file looked wrong until "重新扫描频道" refetched it and the network path rebuilt the row
+ * from the manifest. The caption is cached too, so the same reconstruction is possible offline -
+ * there is no need to wait for the network to know what the file is called.
+ */
+private fun IosDriveCache.CachedFile.toSnapshot(chatId: Long): FileSnapshot {
+    val manifest = manifestOf(caption)
+    val name = manifest?.name ?: fileName.removeSuffix(SEALED_SUFFIX)
+    val sealed = encrypted || isSealedCaption(caption)
+    return FileSnapshot(
+        chatId = chatId,
+        messageId = messageId,
+        remoteFileId = remoteFileId,
+        fileName = name,
+        // A sealed row's MIME is the container's, which says nothing about the file: take the
+        // manifest's, and fall back to the extension of the name we just recovered.
+        mimeType = manifest?.mimeType ?: if (sealed) mimeTypeOf(name) else mimeType,
+        sizeBytes = manifest?.sizeBytes ?: sizeBytes,
+        caption = caption,
+        dateSeconds = dateSeconds,
+        encrypted = sealed,
+        // Whether a key is present is a live question, so it is asked now rather than cached.
+        locked = manifest == null && isLockedCaption(caption),
+        folderPath = manifest?.folderPath ?: folderPath,
+        folderId = manifest?.folderId,
+        trashedAt = manifest?.trashedAt,
+    )
+}
 
 /**
  * Caches a document, recording whether its bytes are sealed.
