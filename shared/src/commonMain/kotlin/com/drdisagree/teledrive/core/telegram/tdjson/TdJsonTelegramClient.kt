@@ -443,7 +443,7 @@ class TdJsonTelegramClient(
         engine.send(
             TdRequestBuilder("setAuthenticationEmailAddress").str("email_address", email),
             allowError = true,
-        )
+        ).requireOk("setAuthenticationEmailAddress")
     }
 
     override suspend fun submitEmailCode(code: String) {
@@ -451,21 +451,21 @@ class TdJsonTelegramClient(
             TdRequestBuilder("checkAuthenticationEmailCode")
                 .obj("code", tdObject("emailAddressAuthenticationCode") { it.str("code", code) }),
             allowError = true,
-        )
+        ).requireOk("checkAuthenticationEmailCode")
     }
 
     override suspend fun submitCode(code: String) {
         engine.send(
             TdRequestBuilder("checkAuthenticationCode").str("code", code),
             allowError = true,
-        )
+        ).requireOk("checkAuthenticationCode")
     }
 
     override suspend fun submitPassword(password: String) {
         engine.send(
             TdRequestBuilder("checkAuthenticationPassword").str("password", password),
             allowError = true,
-        )
+        ).requireOk("checkAuthenticationPassword")
     }
 
     override suspend fun resendCode() {
@@ -473,7 +473,36 @@ class TdJsonTelegramClient(
             TdRequestBuilder("resendAuthenticationCode")
                 .obj("reason", tdObject("resendCodeReasonUserRequest")),
             allowError = true,
-        )
+        ).requireOk("resendAuthenticationCode")
+    }
+
+    /**
+     * Turns the `error` object TDLib answers with into an exception.
+     *
+     * Every call above passes `allowError = true`, which means a rejected request comes back as an
+     * ordinary return value instead of being thrown. Nothing used to look at it, so entering a code
+     * Telegram refused (`PHONE_CODE_INVALID`, `PHONE_CODE_EXPIRED`, `FLOOD_WAIT_X`) did exactly
+     * nothing visible: the button went back to "继续" and the screen sat on the code prompt forever,
+     * which is indistinguishable from a hang. The same silence made the resend button look dead.
+     */
+    private fun TdJson.requireOk(operation: String) {
+        if (typeName() != "error") return
+        val objectValue = this as? TdJson.Obj
+        val code = objectValue?.intOrNull("code") ?: 0
+        val detail = objectValue?.stringOrNull("message") ?: "unknown error"
+        throw TelegramException.from(code, "$operation: $detail")
+    }
+
+    /**
+     * Cancels a transfer by the id the rest of the app uses.
+     *
+     * The interface only knows numeric file ids, and resolving one is this class's job: a look-up
+     * that fails is not worth an error, because the transfer it names is already over.
+     */
+    override suspend fun cancelDownload(remoteFileId: String) {
+        val fileId = runCatching { resolveFileId(remoteFileId) }.getOrNull() ?: return
+        downloadedFileIds.remove(fileId)
+        cancelFileDownload(fileId)
     }
 
     override suspend fun logout() {

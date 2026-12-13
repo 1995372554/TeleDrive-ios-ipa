@@ -48,6 +48,7 @@ struct EncryptionSettingsView: View {
                     keyState(settings)
         filesSection(settings)
         backupSection(settings)
+        browsingSection(settings)
         identitySection()
         diagSection()
                 } else {
@@ -186,6 +187,38 @@ struct EncryptionSettingsView: View {
     }
 
     // MARK: - Key state
+
+    /// Whether the viewer warms up the pages either side of the one on screen.
+    ///
+    /// On by default, because a swipe that waits is what people notice. Off is for a metered
+    /// connection, where fetching a page that may never be looked at is the worse surprise.
+    @ViewBuilder
+    private func browsingSection(_ settings: SettingsSnapshot) -> some View {
+        Section {
+            Toggle(isOn: Binding(
+                get: { settings.prefetchNeighbors },
+                set: { value in
+                    busy = true
+                    model.setPrefetchNeighbors(value) { error in
+                        busy = false
+                        message = error
+                    }
+                }
+            )) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text("预加载相邻文件")
+                    Text("查看照片或视频时，顺带取下一张。关闭后只有正在看的那一个会下载。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .disabled(busy)
+        } header: {
+            Text("浏览")
+        } footer: {
+            Text("关闭可以省流量；滑到还没取回的文件时会显示下载提示，点了才取。")
+        }
+    }
 
     @ViewBuilder
     private func keyState(_ settings: SettingsSnapshot) -> some View {

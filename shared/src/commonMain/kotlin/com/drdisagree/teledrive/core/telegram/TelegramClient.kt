@@ -164,6 +164,17 @@ interface TelegramClient {
 
     suspend fun cancelFileDownload(fileId: Int)
 
+    /**
+     * Stops the transfer behind [remoteFileId] but keeps the bytes already fetched.
+     *
+     * TDLib parks a partial file in its own directory and resumes from `downloaded_prefix_size`, so
+     * a later [downloadDocument] for the same id continues where this stopped. That is what makes a
+     * pause different from a cancel: the second one is the one that throws the work away.
+     */
+    suspend fun cancelDownload(remoteFileId: String) {
+        // Optional: an implementation that only knows numeric ids can leave this alone.
+    }
+
     suspend fun clearDownloadedFiles()
 
     suspend fun deleteLocalCopy(remoteFileId: String)

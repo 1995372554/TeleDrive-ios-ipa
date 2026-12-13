@@ -209,7 +209,14 @@ final class AppModel: ObservableObject {
     }
 
     func submitPassword(_ password: String, done: @escaping (String?) -> Void) {
-        facade?.submitPassword(password: password, onResult: done)
+        facade?.submitPassword(password: password, onResult: { [weak self] message in
+            // Stored only once Telegram accepted it, so a typo never becomes the saved password.
+            if message == nil, let accepted = self?.facade?.passwordToPersist {
+                try? KeychainStore.store(accepted, as: .password)
+            }
+            self?.facade?.clearPendingPassword()
+            done(message)
+        })
     }
 
     func submitEmail(_ email: String, done: @escaping (String?) -> Void) {
@@ -222,6 +229,15 @@ final class AppModel: ObservableObject {
 
     func restart() {
         facade?.restartAuthentication(onResult: { _ in })
+    }
+
+    /// Restarts the handshake and reports back, so the button can say what happened.
+    ///
+    /// The old version returned immediately and dropped the answer, which is why "返回上一步" looked
+    /// broken: the view it sits in is replaced by whatever state Telegram reports next, and when that
+    /// state did not change there was no feedback at all.
+    func restart(done: @escaping (String?) -> Void) {
+        facade?.restartAuthentication(onResult: done)
     }
 
     /// Writes whatever the facade minted or accepted into the Keychain.
@@ -251,6 +267,11 @@ final class AppModel: ObservableObject {
 
     func resendCode() {
         facade?.resendCode(onResult: { _ in })
+    }
+
+    /// Asks Telegram to send another code and passes its answer to the caller.
+    func resendCode(done: @escaping (String?) -> Void) {
+        facade?.resendCode(onResult: done)
     }
 
     // ---- drives and files -----------------------------------------------------------------
@@ -1159,18 +1180,49 @@ final class AppModel: ObservableObject {
     }
 
     func download(_ file: FileSnapshot) {
-        facade?.downloadFile(remoteFileId: file.remoteFileId, onResult: { [weak self] path, message in
-            if let message {
-                self?.lastError = message
-            } else if let path {
-                self?.lastError = nil
-                self?.lastSavedPath = path
+        facade?.downloadFile(
+            remoteFileId: file.remoteFileId,
+            chatId: file.chatId,
+            messageId: file.messageId,
+            onResult: { [weak self] path, message in
+                if let message {
+                    self?.lastError = message
+                } else if let path {
+                    self?.lastError = nil
+                    self?.lastSavedPath = path
+                }
             }
-        })
+        )
     }
 
     func cancel(_ file: FileSnapshot) {
         facade?.cancelDownload(remoteFileId: file.remoteFileId)
+    }
+
+    /// Stops a transfer without throwing away what already arrived.
+    func pauseDownload(remoteId: String) {
+        facade?.pauseDownload(remoteFileId: remoteId)
+    }
+
+    /// Picks a paused transfer back up.
+    ///
+    /// The row carries the chat and message ids precisely so this can run from the download list,
+    /// where there is no file row to hand in: TDLib resumes from the prefix it kept, so this is a
+    /// continuation rather than a second download of the same bytes.
+    func resumeDownload(_ download: DownloadSnapshot) {
+        facade?.downloadFile(
+            remoteFileId: download.remoteFileId,
+            chatId: download.chatId,
+            messageId: download.messageId,
+            onResult: { [weak self] path, message in
+                if let message {
+                    self?.lastError = message
+                } else if let path {
+                    self?.lastError = nil
+                    self?.lastSavedPath = path
+                }
+            }
+        )
     }
 
     /// Cancels by id, for the progress row, which has no file row to point at.
@@ -1222,6 +1274,67 @@ final class AppModel: ObservableObject {
     /// the facade actually holds rather than what the last tap assumed.
     func reloadSettings() {
         settings = facade?.settingsSnapshot()
+    }
+
+    // ---- saved account --------------------------------------------------------------------
+
+    /// What this device knows about the last account, for the "use it again" offer.
+    ///
+    /// Deliberately not an auto-fill. The same phone may be signing into a second account, and
+    /// silently prefilled secrets turn that into a mistake nobody notices until Telegram accepts
+    /// the wrong account. The sign-in screen offers this as one explicit button instead.
+    struct SavedIdentity {
+        let apiId: String
+        let apiHash: String
+        let phone: String
+        let password: String?
+
+        var summary: String {
+            phone.isEmpty ? "已保存的 api_id / api_hash" : phone
+        }
+    }
+
+    var savedIdentity: SavedIdentity? {
+        guard let apiId = KeychainStore.load(.apiId),
+              let apiHash = KeychainStore.load(.apiHash) else { return nil }
+        return SavedIdentity(
+            apiId: apiId,
+            apiHash: apiHash,
+            phone: KeychainStore.load(.phone) ?? "",
+            password: KeychainStore.load(.password)
+        )
+    }
+
+    /// Forgets the account, the number and the password - not the keys.
+    ///
+    /// Narrow on purpose: the root key and the session key are what make the existing files legible
+    /// and the session database openable, so deleting those to "sign out" would cost the library.
+    func forgetSavedAccount() {
+        KeychainStore.delete(.apiId)
+        KeychainStore.delete(.apiHash)
+        KeychainStore.delete(.phone)
+        KeychainStore.delete(.password)
+    }
+
+    /// Whether the viewer may fetch the media beside the one on screen.
+    var prefetchNeighbors: Bool {
+        settings?.prefetchNeighbors ?? true
+    }
+
+    func setPrefetchNeighbors(_ enabled: Bool, done: @escaping (String?) -> Void) {
+        facade?.setPrefetchNeighbors(enabled: enabled, onResult: { [weak self] message in
+            if let message { self?.lastError = message }
+            self?.reloadSettings()
+            done(message)
+        })
+    }
+
+    /// The file row behind a remote id, when some list still holds it.
+    func file(forRemoteId remoteFileId: String) -> FileSnapshot? {
+        for rows in filesByChat.values {
+            if let match = rows.first(where: { $0.remoteFileId == remoteFileId }) { return match }
+        }
+        return savedFiles.first { $0.remoteFileId == remoteFileId }
     }
 
     func setEncryptFiles(_ enabled: Bool, done: @escaping (String?) -> Void) {

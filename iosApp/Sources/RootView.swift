@@ -185,9 +185,41 @@ private struct PhoneEntryView: View {
     @State private var phone = ""
     @State private var error: String?
     @State private var busy = false
+    @State private var usingSaved = false
 
     var body: some View {
         Form {
+            // Offered, never applied: this phone may be signing into a second account, and a form
+            // that arrives already filled in makes "wrong account" an easy mistake that stays
+            // invisible until Telegram accepts it. One tap fills everything for the common case.
+            if let saved = model.savedIdentity, !usingSaved {
+                Section {
+                    Button {
+                        apiId = saved.apiId
+                        apiHash = saved.apiHash
+                        phone = saved.phone.isEmpty ? model.rememberedPhone : saved.phone
+                        usingSaved = true
+                    } label: {
+                        HStack(spacing: 10) {
+                            Image(systemName: "person.crop.circle.badge.checkmark")
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("使用已保存的账号登录")
+                                Text(saved.summary)
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                    }
+                    Button("清除已保存的账号", role: .destructive) {
+                        model.forgetSavedAccount()
+                    }
+                } header: {
+                    Text("已保存的账号")
+                } footer: {
+                    Text("填入后仍然可以修改。验证码不保存，每次登录都要重新输入。")
+                        .font(.caption2)
+                }
+            }
             Section("Telegram API") {
                 TextField("api_id", text: $apiId).keyboardType(.numberPad)
                 TextField("api_hash", text: $apiHash).autocorrectionDisabled()
@@ -212,16 +244,6 @@ private struct PhoneEntryView: View {
             }
         }
         .navigationTitle("登录")
-        // Filled from the keychain rather than left blank: after a re-install the whole point is
-        // that the user does not retype what this device already knows. The pair is still shown in
-        // a text field rather than hidden, because a wrong api_hash has to be correctable.
-        .task { prefill() }
-    }
-
-    private func prefill() {
-        if apiId.isEmpty { apiId = KeychainStore.load(.apiId) ?? "" }
-        if apiHash.isEmpty { apiHash = KeychainStore.load(.apiHash) ?? "" }
-        if phone.isEmpty { phone = KeychainStore.load(.phone) ?? model.rememberedPhone }
     }
 
     private func submit() {
@@ -263,6 +285,7 @@ private struct CredentialFormView: View {
     @EnvironmentObject private var model: AppModel
     @State private var value = ""
     @State private var error: String?
+    @State private var notice: String?
     @State private var busy = false
 
     var body: some View {
@@ -280,13 +303,28 @@ private struct CredentialFormView: View {
             if let error {
                 Section { Text(error).foregroundStyle(.red) }
             }
+            if let notice {
+                Section {
+                    Text(notice).font(.footnote).foregroundStyle(.secondary)
+                }
+            }
             Section {
                 Button(busy ? "校验中…" : "继续") { send() }
                     .disabled(busy || value.isEmpty)
             }
             if field == .code {
                 Section {
-                    Button("重新发送验证码") { model.resendCode() }
+                    Button("重新发送验证码") {
+                        notice = "正在请求…"
+                        model.resendCode { failure in
+                            // Telegram's answer is the useful part: FLOOD_WAIT carries the seconds
+                            // left, and a silent button is what made this look broken.
+                            notice = failure.map { "发送失败：\($0)" } ?? "已请求重新发送，请查收。"
+                        }
+                    }
+                } footer: {
+                    Text("收不到就再点一次；Telegram 限制频率时会在这里说明还要等多久。")
+                        .font(.caption2)
                 }
             }
             // Without this the sign-in flow was one-way: each step replaces the previous screen
@@ -299,13 +337,27 @@ private struct CredentialFormView: View {
                 Button("返回上一步") {
                     busy = true
                     error = nil
-                    model.restart()
-                    busy = false
+                    notice = nil
+                    model.restart { failure in
+                        busy = false
+                        error = failure
+                    }
                 }
                 .disabled(busy)
+            } footer: {
+                Text("重新开始握手；已经登录的会话不会因此丢失。")
+                    .font(.caption2)
             }
         }
         .navigationTitle(title)
+        .task {
+            // Only the two-step password: the code that arrives by SMS is never stored, so there is
+            // nothing to fill in for it. The note stays visible so a filled field is never silent.
+            if field == .password, value.isEmpty, let saved = KeychainStore.load(.password) {
+                value = saved
+                notice = "已填入这台设备保存的密码，可以直接继续。"
+            }
+        }
     }
 
     private func send() {

@@ -44,6 +44,14 @@ internal class IosSettings(private val directories: IosStorageDirectories) {
          */
         val storageChatId: Long = 0L,
         /**
+         * Whether the viewer may fetch the media on either side of the one being looked at.
+         *
+         * On by default, because swiping into a photo that then takes a second to appear is the
+         * reason a viewer feels slow. Off is a legitimate choice too: paging through a channel of
+         * hundred-megabyte videos costs a gigabyte of traffic for pictures nobody stopped on.
+         */
+        val prefetchNeighbors: Boolean = true,
+        /**
          * The proxy the app should dial through, or all-empty when none is saved.
          *
          * Held here rather than in TDLib for the same reason the JVM build keeps its proxies in the
@@ -107,6 +115,11 @@ internal class IosSettings(private val directories: IosStorageDirectories) {
     fun storageChatId(): Long = read().storageChatId
 
     fun setStorageChatId(chatId: Long) = write(read().copy(storageChatId = chatId))
+
+    fun prefetchNeighbors(): Boolean = read().prefetchNeighbors
+
+    fun setPrefetchNeighbors(enabled: Boolean) =
+        write(read().copy(prefetchNeighbors = enabled))
 
     /** The account last seen here, or null when nobody has ever signed in on this device. */
     fun account(): AccountPayload? = read().account.takeIf { it.userId != 0L }

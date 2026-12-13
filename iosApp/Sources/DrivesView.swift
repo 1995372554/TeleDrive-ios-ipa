@@ -639,7 +639,9 @@ struct FilesView: View {
     /// Not filtered by drive. A download carries only a remote id, and hiding a running transfer
     /// because the user walked into another folder would leave it with no visible way to cancel it.
     private var activeDownloads: [DownloadSnapshot] {
-        model.downloads.filter { $0.isDownloading || $0.isFailed }
+        // Paused transfers belong here too: a row that vanished when the user paused it would leave
+        // no visible way to start it again.
+        model.downloads.filter { $0.isLive }
     }
 
     /// A cheap value that changes exactly when a download moves or finishes.
@@ -668,7 +670,10 @@ struct FilesView: View {
                             DownloadRow(
                                 download: download,
                                 name: model.fileName(forRemoteId: download.remoteFileId),
-                                cancel: { model.cancelDownload(remoteId: download.remoteFileId) }
+                                file: model.file(forRemoteId: download.remoteFileId),
+                                cancel: { model.cancelDownload(remoteId: download.remoteFileId) },
+                                pause: { model.pauseDownload(remoteId: download.remoteFileId) },
+                                resume: { model.resumeDownload(download) }
                             )
                         }
                     } header: {
@@ -1260,33 +1265,87 @@ private struct ContentUnavailableViewCompat: View {
 private struct DownloadRow: View {
     let download: DownloadSnapshot
     let name: String
+    /// The file row behind this transfer, when some list still holds it.
+    ///
+    /// Optional because a download carries only a remote id: the row must still draw after the list
+    /// that started it has been walked away from, and a preview is not worth a failure there.
+    let file: FileSnapshot?
     let cancel: () -> Void
+    let pause: () -> Void
+    let resume: () -> Void
+
+    @EnvironmentObject private var model: AppModel
+    @State private var thumb: UIImage?
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
-                Image(systemName: "arrow.down.circle")
-                    .foregroundStyle(.secondary)
-                Text(name).lineLimit(1)
-                Spacer()
-                if download.isDownloading {
+        HStack(alignment: .top, spacing: 10) {
+            preview
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(name).lineLimit(1)
+                    Spacer()
+                    if download.isDownloading {
+                        Button(action: pause) {
+                            Image(systemName: "pause.circle")
+                        }
+                        .buttonStyle(.borderless)
+                    } else if download.isPaused {
+                        Button(action: resume) {
+                            Image(systemName: "play.circle")
+                        }
+                        .buttonStyle(.borderless)
+                    }
                     Button("取消", action: cancel)
                         .font(.caption)
                         .buttonStyle(.borderless)
                 }
-            }
-            if download.isDownloading {
-                ProgressView(value: download.fraction)
-                Text(byteText)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            } else if download.isFailed {
-                Text("下载失败，可以再点一次重试。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                if download.isDownloading {
+                    ProgressView(value: download.fraction)
+                    Text(byteText)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if download.isPaused {
+                    Text("已暂停 · \(byteText)")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else if download.isFailed {
+                    Text("下载失败，可以再点一次重试。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         .padding(.vertical, 2)
+        .task(id: download.remoteFileId) { loadPreview() }
+    }
+
+    /// The same 40pt square the file rows use, so a transfer is recognisable at a glance.
+    ///
+    /// Loaded through the model rather than read from disk here: that path already answers from the
+    /// thumbnail cache, falls back to Telegram's generated preview, and unseals an encrypted one.
+    @ViewBuilder
+    private var preview: some View {
+        if let thumb {
+            Image(uiImage: thumb)
+                .resizable()
+                .scaledToFill()
+                .frame(width: 40, height: 40)
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+        } else {
+            Image(systemName: "arrow.down.circle")
+                .foregroundStyle(.secondary)
+                .frame(width: 40, height: 40)
+        }
+    }
+
+    private func loadPreview() {
+        guard thumb == nil else { return }
+        let target = file ?? model.file(forRemoteId: download.remoteFileId)
+        guard let target else { return }
+        model.thumbnail(for: target) { data in
+            guard let data, let image = UIImage(data: data) else { return }
+            thumb = image
+        }
     }
 
     private var byteText: String {

@@ -58,10 +58,20 @@ enum KeychainStore {
         case apiId = "telegram-api-id.v1"
         case apiHash = "telegram-api-hash.v1"
         case phone = "telegram-phone.v1"
+        case password = "telegram-password.v1"
 
         /// The mirror keeps the account name as the file name so the two copies are trivially
         /// relatable when someone has to look at them.
         var mirrorFileName: String { rawValue }
+
+        /// Whether this value also gets a container mirror.
+        ///
+        /// Everything but the two-step password does: those are the values a re-signed install would
+        /// otherwise lose, and the mirror is what keeps the account reachable. The password is the
+        /// one exception - the keychain item is protected by the device key and a container file is
+        /// not, so it stays in the keychain alone. A lost password costs one retyped line; a leaked
+        /// one costs the account.
+        var isMirrored: Bool { self != .password }
     }
 
     enum KeychainError: LocalizedError {
@@ -119,6 +129,22 @@ enum KeychainStore {
     static func store(_ value: String, as account: Account) throws {
         try writeMirror(value, as: account)
         try? writeKeychain(value, as: account)
+    }
+
+    /// Removes one account from both places.
+    ///
+    /// Used by "forget the saved account", which must not touch the root key: rotating that would
+    /// make every file this device sealed permanently unreadable.
+    static func delete(_ account: Account) {
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: service,
+            kSecAttrAccount as String: account.rawValue,
+        ]
+        SecItemDelete(query as CFDictionary)
+        if let url = mirrorURL(account) {
+            try? FileManager.default.removeItem(at: url)
+        }
     }
 
     /// A one-line-per-account report of where each secret was found.
@@ -193,6 +219,7 @@ enum KeychainStore {
     }
 
     private static func readMirror(_ account: Account) -> String? {
+        guard account.isMirrored else { return nil }
         guard let url = mirrorURL(account),
               let data = try? Data(contentsOf: url),
               let text = String(data: data, encoding: .utf8) else { return nil }
@@ -200,6 +227,7 @@ enum KeychainStore {
     }
 
     private static func writeMirror(_ value: String, as account: Account) throws {
+        guard account.isMirrored else { return }
         guard let url = mirrorURL(account) else { throw KeychainError.mirrorUnavailable }
         let fm = FileManager.default
         try fm.createDirectory(

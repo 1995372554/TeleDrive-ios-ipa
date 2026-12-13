@@ -587,6 +587,7 @@ class IosAppFacade(
 
     private var pendingApiCredentials: String? = null
     private var pendingPhoneNumber: String? = null
+    private var pendingPassword: String? = null
 
     /** The pair the shell read back out of the Keychain before this facade was built. */
     private val keychainCredentials: TelegramCredentials? =
@@ -677,7 +678,26 @@ class IosAppFacade(
         unitCall(onResult) { client.submitEmailCode(code) }
 
     fun submitPassword(password: String, onResult: (String?) -> Unit) =
-        unitCall(onResult) { client.submitPassword(password) }
+        unitCall(onResult) {
+            client.submitPassword(password)
+            // Only once Telegram accepted it: a typo must not become the saved password.
+            pendingPassword = password
+        }
+
+    /**
+     * The two-step password Telegram accepted, for the shell to put in the Keychain.
+     *
+     * It is not kept for the next sign-in to fill in silently - the code that arrives by SMS is
+     * never stored at all - but a returning user who cannot remember which password this account
+     * uses is exactly who a "sign in with the saved account" button is for.
+     */
+    val passwordToPersist: String?
+        get() = pendingPassword
+
+    /** Drops the in-memory copy; the Keychain copy is the shell's to keep or delete. */
+    fun clearPendingPassword() {
+        pendingPassword = null
+    }
 
     fun requestQrCodeAuthentication(onResult: (String?) -> Unit) =
         unitCall(onResult) { client.requestQrCodeAuthentication() }
@@ -925,7 +945,19 @@ class IosAppFacade(
         backupChatTitle = driveTitleOf(settings.backupChatId()),
         hasContentKey = wrappedKeys.exists(CryptoKeys.CONTENT),
         rootKeyWasRecreated = rootKey.wasRecreated,
+        prefetchNeighbors = settings.prefetchNeighbors(),
     )
+
+    /**
+     * Whether the viewer may fetch the media beside the one on screen.
+     *
+     * Stored, not guessed: the trade is real in both directions - swiping into an unloaded photo is
+     * what makes a viewer feel slow, and a page of large videos is what makes a phone bill spike.
+     */
+    fun setPrefetchNeighbors(enabled: Boolean, onResult: (String?) -> Unit) {
+        settings.setPrefetchNeighbors(enabled)
+        deliver { onResult(null) }
+    }
 
     /**
      * Turns sealing of new uploads on or off.
@@ -2793,7 +2825,12 @@ class IosAppFacade(
      * TDLib's transfer ends and then failing to open would leave a row that says it is saved and a
      * file that cannot be opened, which is worse than an honest failure.
      */
-    fun downloadFile(remoteFileId: String, onResult: (String?, String?) -> Unit) {
+    fun downloadFile(
+        remoteFileId: String,
+        chatId: Long,
+        messageId: Long,
+        onResult: (String?, String?) -> Unit,
+    ) {
         if (activeDownloads.containsKey(remoteFileId)) {
             deliver { onResult(null, "already downloading") }
             return
@@ -2805,6 +2842,8 @@ class IosAppFacade(
                 val knownSize = knownFile(remoteFileId)?.sizeBytes ?: 0L
                 updateDownload(remoteFileId) {
                     it.copy(
+                        chatId = if (chatId != 0L) chatId else it.chatId,
+                        messageId = if (messageId != 0L) messageId else it.messageId,
                         totalBytes = if (it.totalBytes > 0L) it.totalBytes else knownSize,
                         state = DownloadState.DOWNLOADING
                     )
@@ -2861,8 +2900,16 @@ class IosAppFacade(
                 }
                 deliver { onResult(path, null) }
             }.onFailure { error ->
-                updateDownload(remoteFileId) { it.copy(state = DownloadState.FAILED) }
-                val message = error.message
+                // A pause or a cancel already said what happened; re-labelling the row FAILED would
+                // turn a deliberate stop into an error the user cannot explain. The same applies to
+                // the callback: it must not report a failure for something the user asked for.
+                val stopped = _downloads.value[remoteFileId]?.state
+                val deliberate = stopped == DownloadState.PAUSED ||
+                    stopped == DownloadState.CANCELLED
+                if (!deliberate) {
+                    updateDownload(remoteFileId) { it.copy(state = DownloadState.FAILED) }
+                }
+                val message = if (deliberate) null else error.message
                 deliver { onResult(null, message) }
             }
             activeDownloads.remove(remoteFileId)
@@ -3703,6 +3750,25 @@ class IosAppFacade(
     fun cancelDownload(remoteFileId: String) {
         activeDownloads.remove(remoteFileId)?.cancel()
         updateDownload(remoteFileId) { it.copy(state = DownloadState.CANCELLED) }
+        // Cancelling the coroutine only stops this process from watching; TDLib keeps pulling
+        // bytes until it is told otherwise, which is a download the user believed they stopped.
+        scope.launch { runCatching { client.cancelDownload(remoteFileId) } }
+    }
+
+    /**
+     * Stops a running download and keeps what has already arrived.
+     *
+     * The bytes stay in TDLib's file directory, and [downloadFile] for the same id resumes from
+     * there rather than from zero - the same mechanics a cancel uses, but the row stays visible and
+     * says PAUSED instead of looking like it failed.
+     */
+    fun pauseDownload(remoteFileId: String) {
+        val running = activeDownloads.remove(remoteFileId)
+        updateDownload(remoteFileId) { it.copy(state = DownloadState.PAUSED) }
+        scope.launch {
+            runCatching { client.cancelDownload(remoteFileId) }
+            running?.cancel()
+        }
     }
 
     private val activeDownloads = mutableMapOf<String, Job>()
@@ -3818,7 +3884,7 @@ data class AuthSnapshot(
 
 enum class ConnectionSnapshot { WAITING_FOR_NETWORK, CONNECTING, UPDATING, READY }
 
-enum class DownloadState { QUEUED, DOWNLOADING, COMPLETED, FAILED, CANCELLED }
+enum class DownloadState { QUEUED, DOWNLOADING, COMPLETED, FAILED, CANCELLED, PAUSED }
 
 enum class UploadState { QUEUED, UPLOADING, COMPLETED, FAILED, CANCELLED }
 
@@ -4133,7 +4199,16 @@ data class SettingsSnapshot(
      * so the settings screen can explain why previously stored credentials stopped working, rather
      * than leaving the user to conclude the app forgot their API hash.
      */
-    val rootKeyWasRecreated: Boolean
+    val rootKeyWasRecreated: Boolean,
+    /**
+     * Whether the viewer may fetch the media on either side of the one on screen.
+     *
+     * On by default, because swiping into a photo that then takes a second to appear is why a
+     * viewer feels slow. Off is legitimate too: a page of large videos costs a lot of traffic for
+     * pictures nobody stopped on.
+     */
+    val prefetchNeighbors: Boolean = true,
+) {
 ) {
     /** True once a channel has been chosen; the create button stays disabled until then. */
     val hasBackupChannel: Boolean get() = backupChatId != 0L
@@ -4179,7 +4254,14 @@ data class DownloadSnapshot(
     val transferredBytes: Long,
     val totalBytes: Long,
     val state: DownloadState,
-    val localPath: String
+    val localPath: String,
+    /**
+     * Where the file lives in the chat, so a progress row can draw the same preview the file list
+     * does instead of an anonymous arrow. Zero when the caller did not know - the row then falls
+     * back to an icon.
+     */
+    val chatId: Long = 0L,
+    val messageId: Long = 0L,
 ) {
     //
     // Mirrors [state] for the same reason as the AuthSnapshot flags above: the Swift shell
@@ -4188,6 +4270,10 @@ data class DownloadSnapshot(
     val isDownloading: Boolean get() = state == DownloadState.DOWNLOADING
     val isCompleted: Boolean get() = state == DownloadState.COMPLETED
     val isFailed: Boolean get() = state == DownloadState.FAILED
+    val isPaused: Boolean get() = state == DownloadState.PAUSED
+
+    /** True while a row is worth drawing: running, paused, or stopped with a reason. */
+    val isLive: Boolean get() = isDownloading || isPaused || isFailed
 
     /** 0.0 until TDLib reports a total size; otherwise the completed fraction in 0.0..1.0. */
     val fraction: Double

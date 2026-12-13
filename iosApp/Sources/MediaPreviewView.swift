@@ -15,6 +15,7 @@ struct MediaPreviewView: View {
     @State private var index: Int
     @State private var showingInfo = false
     @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var model: AppModel
 
     /// [start] is the tapped row; the pages are only the media, so its position is looked up
     /// rather than passed, which keeps the caller from having to compute an index into a list it
@@ -41,7 +42,15 @@ struct MediaPreviewView: View {
             } else {
                 TabView(selection: $index) {
                     ForEach(Array(files.enumerated()), id: \.element.messageId) { offset, file in
-                        PreviewPage(file: file, isActive: offset == index)
+                        PreviewPage(
+                            file: file,
+                            isActive: offset == index,
+                            // The page beside the one on screen is warmed up only when the user
+                            // allowed it. Off means a swipe shows the download hint and nothing is
+                            // fetched until that page becomes the one being looked at.
+                            shouldLoad: offset == index
+                                || (model.prefetchNeighbors && abs(offset - index) == 1)
+                        )
                             .tag(offset)
                     }
                 }
@@ -99,6 +108,8 @@ struct MediaPreviewView: View {
 private struct PreviewPage: View {
     let file: FileSnapshot
     let isActive: Bool
+    /// True for the page on screen, and for its neighbours while prefetching is on.
+    let shouldLoad: Bool
 
     @EnvironmentObject private var model: AppModel
     @State private var image: UIImage?
@@ -108,6 +119,14 @@ private struct PreviewPage: View {
 
     private var isVideo: Bool {
         file.mimeType.lowercased().hasPrefix("video/")
+    }
+
+    /// Changes when the page starts or stops being one this view should load.
+    ///
+    /// The task is keyed on this rather than the file id so turning prefetch on or off while the
+    /// viewer is open takes effect on the next swipe instead of only after a relaunch.
+    private var loadKey: String {
+        "\(file.messageId)/\(shouldLoad)"
     }
 
     var body: some View {
@@ -131,7 +150,12 @@ private struct PreviewPage: View {
                 ProgressView().tint(.white)
             }
         }
-        .task(id: file.messageId) { await resolve() }
+        .task(id: loadKey) {
+            // A neighbour that is not warmed keeps its spinner rather than fetching: the setting is
+            // about traffic, so "not loaded" has to stay not loaded until this page is on screen.
+            guard shouldLoad else { return }
+            await resolve()
+        }
         .onChange(of: isActive) { active in
             // Only the page being looked at makes noise: two players running at once would keep
             // audio going after a swipe.
