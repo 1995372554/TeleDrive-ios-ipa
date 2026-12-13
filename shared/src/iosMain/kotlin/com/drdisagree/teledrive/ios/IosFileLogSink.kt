@@ -34,6 +34,15 @@ class IosFileLogSink(private val path: String) : LogSink {
     @Volatile
     private var failed = false
 
+    /**
+     * Bytes known to be in the file, or -1 before the first write reads the real size.
+     *
+     * Tracked in memory instead of stat-ing on every record: `write` is called for every log line,
+     * and the cap only has to be approximately right.
+     */
+    @Volatile
+    private var written: Long = -1L
+
     override fun write(level: Char, tag: String, message: String, throwable: Throwable?) {
         // One failure disables the sink: a full disk or a removed container would otherwise make
         // every log call retry an open that cannot succeed.
@@ -70,6 +79,104 @@ class IosFileLogSink(private val path: String) : LogSink {
             // Byte count, not character count: the file is UTF-8 and a multi-byte character would
             // otherwise be truncated mid-sequence.
             val bytes = text.encodeToByteArray()
+            bytes.usePinned { pinned ->
+                fwrite(pinned.addressOf(0), 1uL, bytes.size.toULong(), stream)
+            }
+            if (written >= 0L) written += bytes.size
+        } finally {
+            fclose(stream)
+        }
+        capSize()
+    }
+
+    /**
+     * Keeps the file bounded, because nothing else did.
+     *
+     * Verbose logging writes every TDLib update, which reached 15 MB in under a day - too large to
+     * hand to anyone and slow to read back. Detailed logging is worth keeping, so the file is
+     * trimmed instead of throttled: when it passes [MAX_BYTES] the older half is dropped and the
+     * most recent half kept, which is the part a failure report needs.
+     *
+     * Any failure here is swallowed: a log that cannot be trimmed is not a reason to break the app
+     * it is meant to diagnose, and [failed] already covers an unusable container.
+     */
+    private fun capSize() {
+        if (failed) return
+        try {
+            if (written < 0L) written = fileSize(path)
+            if (written <= MAX_BYTES) return
+            val size = fileSize(path)
+            if (size <= MAX_BYTES) {
+                written = size
+                return
+            }
+            val keep = minOf(MAX_BYTES / 2, size).toInt()
+            val tail = readTailBytes(keep) ?: return
+            writeBytesAtomically(tail)
+            written = tail.size.toLong()
+        } catch (trimFailure: Throwable) {
+            // Nothing to report to: this *is* the log. A heap exhaustion while copying the tail is
+            // the one case worth remembering, because retrying every write would make it worse.
+            if (trimFailure is OutOfMemoryError) failed = true
+        }
+    }
+
+    private companion object {
+        /**
+         * Ceiling for the on-disk log.
+         *
+         * Two megabytes holds roughly a day of ordinary use with verbose logging on, which is the
+         * window a failure report needs; beyond it the older lines are what get dropped.
+         */
+        const val MAX_BYTES: Long = 2L * 1024L * 1024L
+    }
+
+    /** The last [keep] bytes of the file, or null when it cannot be read. */
+    private fun readTailBytes(keep: Int): ByteArray? {
+        val size = fileSize(path)
+        if (size <= 0L) return null
+        val stream = fopen(path, "r") ?: return null
+        try {
+            // Read forwards and discard: a seek would need another cinterop binding, and the file is
+            // capped at a few megabytes, so one pass is cheaper than one more unverifiable symbol.
+            var remaining = size - keep
+            val scratch = ByteArray(64 * 1024)
+            while (remaining > 0L) {
+                val want = minOf(remaining, scratch.size.toLong()).toInt()
+                val read = memScoped {
+                    scratch.usePinned { pinned ->
+                        fread(pinned.addressOf(0), 1uL, want.toULong(), stream).toInt()
+                    }
+                }
+                if (read <= 0) return null
+                remaining -= read
+            }
+            val tail = ByteArray(minOf(keep.toLong(), size).toInt())
+            var offset = 0
+            while (offset < tail.size) {
+                val read = memScoped {
+                    tail.usePinned { pinned ->
+                        fread(
+                            pinned.addressOf(offset),
+                            1uL,
+                            (tail.size - offset).toULong(),
+                            stream,
+                        ).toInt()
+                    }
+                }
+                if (read <= 0) break
+                offset += read
+            }
+            return if (offset == tail.size) tail else tail.copyOfRange(0, offset)
+        } finally {
+            fclose(stream)
+        }
+    }
+
+    private fun writeBytesAtomically(bytes: ByteArray) {
+        val stream = fopen(path, "w") ?: return
+        try {
+            if (bytes.isEmpty()) return
             bytes.usePinned { pinned ->
                 fwrite(pinned.addressOf(0), 1uL, bytes.size.toULong(), stream)
             }

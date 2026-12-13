@@ -82,6 +82,9 @@ class TdJsonTelegramClient(
         onBufferOverflow = BufferOverflow.DROP_OLDEST,
     )
 
+    /** Per-type counts for update kinds this client does not handle; see [onUpdate]. */
+    private val unknownUpdateCounts = mutableMapOf<String, Int>()
+
     private val startLock = Mutex()
     private var started = false
     private var credentials: TelegramCredentials? = null
@@ -250,7 +253,18 @@ class TdJsonTelegramClient(
             "updateDeleteMessages", "updateDeleteMessagesByDay",
             -> messageUpdates.tryEmit(update)
 
-            else -> SafeLog.d(TAG, "unhandled update $type")
+            else -> {
+                // One line per ignored update is what turned a day of use into 185k lines and 15 MB,
+                // with the upload lines that actually mattered buried inside it. Counting per type
+                // keeps the signal - "something is arriving that we do not handle" - without the
+                // volume. The receive loop is single-threaded, so a plain map is enough.
+                val key = type ?: "<none>"
+                val count = (unknownUpdateCounts[key] ?: 0) + 1
+                unknownUpdateCounts[key] = count
+                if (count == 1 || count % UNKNOWN_UPDATE_LOG_EVERY == 0) {
+                    SafeLog.d(TAG, "unhandled update $key (#$count)")
+                }
+            }
         }
     }
 
@@ -1867,10 +1881,68 @@ class TdJsonTelegramClient(
                     )
                     throw TelegramException(-1, "sendMessage returned no document")
                 }
-            trySend(TelegramUploadEvent.Completed(document))
+            // sendMessage only proves the message exists locally; TDLib keeps pushing the bytes
+            // afterwards, and until it does the document carries an empty remote id. Both facts
+            // matter. Emitting Completed here is what let a caller delete the source - for a sealed
+            // upload the only copy - out from under the transfer, and storing the empty id is what
+            // makes the resulting row undownloadable.
+            val settled = awaitUploadSettled(chatId, message)
+            val finalDocument = settled ?: document
+            trySend(
+                TelegramUploadEvent.Completed(finalDocument, uploadedConfirmed = settled != null),
+            )
         } finally {
             watcher.cancel()
         }
+    }
+
+    /**
+     * Waits until the sent message carries a server-side file id, re-reading it until it does.
+     *
+     * The signal is the remote id rather than a byte count. TDLib mints that id only once the
+     * payload is on the server, it is the value the rest of the app needs anyway, and the message
+     * object is the one thing that certainly refers to this transfer: `preliminaryUploadFile`
+     * answers with a different file object for the same path, whose progress says nothing about
+     * whether this message ever received its content.
+     *
+     * Polled rather than collected from [fileUpdates]: a terminal update can be delivered before a
+     * collector subscribes, and a missed event would hang the upload forever. Null means "not
+     * confirmed", which a caller must read as "keep the source", never as "delete it".
+     */
+    private suspend fun awaitUploadSettled(chatId: Long, message: TdJson.Obj): RemoteDocument? {
+        val messageId = message.longOrNull("id") ?: return null
+        var elapsed = 0L
+        var announced = false
+        while (elapsed <= UPLOAD_TIMEOUT.inWholeMilliseconds) {
+            val fresh = fetchMessage(chatId, messageId)
+            if (fresh != null) {
+                val document = toRemoteDocument(chatId, fresh)
+                if (document != null && document.remoteFileId.isNotEmpty()) return document
+            }
+            if (!announced && elapsed >= UPLOAD_SLOW_NOTICE_MS) {
+                announced = true
+                SafeLog.d(TAG, "upload still in flight after ${elapsed / 1000}s (message=$messageId)")
+            }
+            delay(UPLOAD_POLL_MS)
+            elapsed += UPLOAD_POLL_MS
+        }
+        SafeLog.w(TAG, "upload unconfirmed after ${elapsed / 1000}s (message=$messageId)")
+        return null
+    }
+
+    /** One `getMessage` round trip; null on any error, because every caller has a fallback. */
+    private suspend fun fetchMessage(chatId: Long, messageId: Long): TdJson.Obj? {
+        val response = runCatching {
+            engine.send(
+                TdRequestBuilder("getMessage")
+                    .num("chat_id", chatId)
+                    .num("message_id", messageId),
+                allowError = true,
+                timeout = 30.seconds,
+            )
+        }.getOrNull() ?: return null
+        val message = response as? TdJson.Obj ?: return null
+        return message.takeIf { it.typeName() == "message" }
     }
 
     override fun downloadDocument(remoteFileId: String): Flow<TelegramDownloadEvent> = channelFlow {
@@ -2014,6 +2086,21 @@ class TdJsonTelegramClient(
         const val STREAM_PRIORITY = 16
         const val POLL_INTERVAL_MS = 250L
         const val DOWNLOAD_TIMEOUT_MS = 300_000L
+
+        /** How often an upload is re-read while waiting for the server to take the payload. */
+        const val UPLOAD_POLL_MS = 1_000L
+
+        /** One log line per this many occurrences of an unhandled update type. */
+        const val UNKNOWN_UPDATE_LOG_EVERY = 1000
+
+        /**
+         * When to say, once, that an upload is still running.
+         *
+         * A stuck transfer and a genuinely slow one look identical from here, so the wait itself is
+         * bounded by [UPLOAD_TIMEOUT] rather than by byte movement; this only leaves a timestamped
+         * line for the next reader of the log.
+         */
+        const val UPLOAD_SLOW_NOTICE_MS = 60_000L
 
         /**
          * Smallest acceptable preview edge, in pixels.
@@ -2178,4 +2265,3 @@ internal fun String.base64Decode(): ByteArray {
     }
     return out
 }
-

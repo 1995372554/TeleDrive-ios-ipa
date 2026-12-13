@@ -52,6 +52,16 @@ internal class IosSettings(private val directories: IosStorageDirectories) {
          * default keeps an older `settings.json` readable, so the version does not move.
          */
         val proxy: ProxyPayload = ProxyPayload(),
+        /**
+         * Sealed staging containers an upload could not delete yet.
+         *
+         * A container is only removed once TDLib confirms the bytes are on the server; when that
+         * confirmation never arrives the file has to stay, because deleting it is what breaks the
+         * transfer. Recording the path here is how it still gets cleaned up - on the next launch,
+         * where no upload is in flight and the file is provably unneeded. Defaulting to empty keeps
+         * an older `settings.json` readable.
+         */
+        val stagingLeftovers: List<String> = emptyList(),
     )
 
     private val json = Json {
@@ -88,6 +98,26 @@ internal class IosSettings(private val directories: IosStorageDirectories) {
     fun storageChatId(): Long = read().storageChatId
 
     fun setStorageChatId(chatId: Long) = write(read().copy(storageChatId = chatId))
+
+    /** Remembers a staging container that must not be deleted until the next launch. */
+    fun addStagingLeftover(path: String) {
+        val current = read()
+        if (path in current.stagingLeftovers) return
+        // A cleanup list, not a history: the oldest entries are the least likely to still matter.
+        write(
+            current.copy(
+                stagingLeftovers = (current.stagingLeftovers + path).takeLast(MAX_STAGING_LEFTOVERS),
+            ),
+        )
+    }
+
+    /** Hands back every recorded container and forgets them; the caller deletes the files. */
+    fun takeStagingLeftovers(): List<String> {
+        val current = read()
+        if (current.stagingLeftovers.isEmpty()) return emptyList()
+        write(current.copy(stagingLeftovers = emptyList()))
+        return current.stagingLeftovers
+    }
 
     /** The saved proxy, or null when none has been entered. */
     fun proxy(): ProxyPayload? = read().proxy.takeIf { it.port != 0 && it.host.isNotEmpty() }
@@ -134,6 +164,9 @@ internal class IosSettings(private val directories: IosStorageDirectories) {
          * switch is absorbable: an old file simply carries a key nothing reads.
          */
         const val VERSION: Int = 1
+
+        /** Upper bound on the cleanup list so a long failure run cannot bloat settings.json. */
+        const val MAX_STAGING_LEFTOVERS: Int = 64
     }
 }
 

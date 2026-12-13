@@ -372,6 +372,11 @@ class IosAppFacade(
      * already-authorized account.
      */
     fun start() {
+        // A staging container left by a previous process is never needed again: an upload cannot
+        // survive a relaunch, so this is the one place they can be cleared for free.
+        settings.takeStagingLeftovers().forEach { path ->
+            runCatching { removeFile(path) }
+        }
         client.engine.start()
         val stored = loadStoredCredentials()
         if (stored == null) {
@@ -970,6 +975,9 @@ class IosAppFacade(
         append("# cachedFiles: ").append(_files.value.values.sumOf { it.size }).append('\n')
         append("# uploads in flight: ").append(_uploads.value.size).append('\n')
         append("# downloads in flight: ").append(_downloads.value.size).append('\n')
+        // Says plainly that an early failure may be missing, so a reader does not conclude "this
+        // never happened" from absence alone.
+        append("# note: the on-device log is capped at 2 MiB; older lines are dropped\n")
         append("---- log ----\n")
     }
 
@@ -1703,9 +1711,14 @@ class IosAppFacade(
      *   and what a download of the plaintext will produce. The container is larger by design, and
      *   reporting that would make every encrypted file look bigger than it is.
      *
-     * The staging copy is deleted in `finally` on every path: a failed upload that leaves it behind
-     * silently doubles the disk cost of the largest files, and those are exactly the ones a user
-     * retries.
+     * The staging copy is deleted once the client confirms the bytes are on the server, and only
+     * then. Deleting it on every path - including "TDLib accepted the message", which happens before
+     * any byte moves - pulled the file out from under the transfer: the channel ended up with a
+     * message that never received its content, so the upload looked like it vanished. A plain
+     * upload never showed this because it reads the user's own file, which stays on disk.
+     *
+     * When confirmation does not arrive the container is recorded in settings and cleared on the
+     * next launch, which bounds the leftover without ever deleting a file TDLib may still need.
      */
     private suspend fun sendOne(
         localId: String,
@@ -1771,6 +1784,7 @@ class IosAppFacade(
         }
 
         var staging: String? = null
+        var stagingSafeToDelete = false
         try {
             val uploadPath: String
             val uploadName: String
@@ -1840,14 +1854,23 @@ class IosAppFacade(
                         )
                     }
                     is TelegramUploadEvent.Completed -> {
+                        stagingSafeToDelete = event.uploadedConfirmed
                         // The message id is the proof the send landed; a channel that later looks
                         // empty can then be compared against this line rather than re-guessed.
                         SafeLog.d(
                             TAG,
                             "sent ${manifest.fileId}: messageId=${event.document.messageId} " +
                                 "remoteId=${event.document.remoteFileId} " +
+                                "confirmed=${event.uploadedConfirmed} " +
                                 "name=${event.document.fileName}",
                         )
+                        if (event.document.remoteFileId.isEmpty()) {
+                            SafeLog.w(
+                                TAG,
+                                "sent ${manifest.fileId} without a remote id; " +
+                                    "the row will need a list refresh to become downloadable",
+                            )
+                        }
                         insertUploaded(chatId, event.document)
                         // The row is retired here rather than kept as a "completed" entry: the
                         // file is now a real row in the list, so a second row for the same
@@ -1860,7 +1883,18 @@ class IosAppFacade(
                 }
             }
         } finally {
-            staging?.let { fileCrypto.discard(it) }
+            val leftover = staging
+            if (leftover != null) {
+                if (stagingSafeToDelete) {
+                    fileCrypto.discard(leftover)
+                } else {
+                    settings.addStagingLeftover(leftover)
+                    SafeLog.w(
+                        TAG,
+                        "upload did not confirm; keeping $leftover for the next launch to clear",
+                    )
+                }
+            }
         }
     }
 
