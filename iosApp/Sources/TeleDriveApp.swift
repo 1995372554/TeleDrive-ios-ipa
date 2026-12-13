@@ -330,6 +330,12 @@ final class AppModel: ObservableObject {
         indexTimers[chatId]?.invalidate()
         indexTimers[chatId] = nil
         indexingChats.remove(chatId)
+        if error == nil {
+            // The walk published the whole channel, so the paging cursor has to read "exhausted".
+            // Left at the last page's cursor, the list would ask for one more page and append rows
+            // it is already showing.
+            nextFromByChat[chatId] = 0
+        }
         if let error, !error.isEmpty {
             lastError = error
         }
