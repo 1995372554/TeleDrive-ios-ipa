@@ -284,6 +284,13 @@ struct FilesView: View {
     @State private var nextFrom: Int64 = 0
     @State private var loading = false
     @State private var showingImporter = false
+    /// The album picker, and the item it handed back.
+    ///
+    /// Separate from `showingImporter` on purpose: the Files browser returns a URL that can be
+    /// uploaded as-is, while a photo library item has to be copied out first, so the two entry
+    /// points cannot share one flag without one of them losing its result.
+    @State private var pickingPhoto = false
+    @State private var pickedItem: PhotosPickerItem?
     @State private var confirmDelete: [FileSnapshot] = []
     @State private var showingConfirmDelete = false
     /// A folder waiting for confirmation before it, and its files, go to the trash.
@@ -939,12 +946,7 @@ struct FilesView: View {
             defer { if gotAccess { url.stopAccessingSecurityScopedResource() } }
             model.upload(url, to: drive, folderPath: folderPath) { _ in }
         }
-        .photosPicker(
-            isPresented: $pickingPhoto,
-            selection: $pickedItem,
-            matching: .any(of: [.images, .videos]),
-            photoLibrary: .shared()
-        )
+        .albumPicker(isPresented: $pickingPhoto, item: $pickedItem)
         .onChange(of: pickedItem) { item in
             guard let item else { return }
             pickedItem = nil
@@ -1739,5 +1741,29 @@ struct FileDetailView: View {
         formatter.dateStyle = .medium
         formatter.timeStyle = .short
         return formatter.string(from: date)
+    }
+}
+
+extension View {
+    /// The album picker, applied only where its API exists.
+    ///
+    /// The deployment target is iOS 16 and the sheet form of `photosPicker` arrived later, so an
+    /// unguarded call would not compile for this target even though every device that runs the app
+    /// in practice is far newer.
+    @ViewBuilder
+    func albumPicker(
+        isPresented: Binding<Bool>,
+        item: Binding<PhotosPickerItem?>
+    ) -> some View {
+        if #available(iOS 17.0, *) {
+            self.photosPicker(
+                isPresented: isPresented,
+                selection: item,
+                matching: .any(of: [.images, .videos]),
+                photoLibrary: .shared()
+            )
+        } else {
+            self
+        }
     }
 }
