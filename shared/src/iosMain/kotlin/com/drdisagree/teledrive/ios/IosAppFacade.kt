@@ -4209,7 +4209,6 @@ data class SettingsSnapshot(
      */
     val prefetchNeighbors: Boolean = true,
 ) {
-) {
     /** True once a channel has been chosen; the create button stays disabled until then. */
     val hasBackupChannel: Boolean get() = backupChatId != 0L
 }
