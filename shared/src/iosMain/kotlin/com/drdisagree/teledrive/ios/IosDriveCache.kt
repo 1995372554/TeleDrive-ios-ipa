@@ -173,6 +173,12 @@ internal class IosDriveCache(private val directories: IosStorageDirectories) {
         }.onFailure { SafeLog.w(TAG, "could not drop drive $chatId from cache", it) }
     }
 
+    /** Forgets every cached drive and count, so the next discovery is a real scan again. */
+    fun clearDrives() {
+        runCatching { removeFile(drivesPath()) }
+            .onFailure { SafeLog.w(TAG, "could not clear the cached drive list", it) }
+    }
+
     /** True when [drive]'s count is older than [maxAgeSeconds], so the caller must recount it. */
     fun isCountStale(drive: CachedDrive, now: Long, maxAgeSeconds: Long): Boolean =
         now - drive.countedAtSeconds > maxAgeSeconds

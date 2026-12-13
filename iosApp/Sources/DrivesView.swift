@@ -15,6 +15,8 @@ struct DrivesView: View {
     /// Deleting a drive removes a channel, so it goes through a confirmation rather than the
     /// swipe alone. A swipe is easy to start by accident while scrolling.
     @State private var pendingDelete: DriveSnapshot?
+    @State private var showingUploads = false
+    @State private var showingSaved = false
 
     var body: some View {
         List {
@@ -90,6 +92,23 @@ struct DrivesView: View {
                 }
             }
             ToolbarItem(placement: .navigationBarTrailing) {
+                // The two libraries that are not a drive: what this device sent, and what it keeps.
+                Menu {
+                    Button {
+                        showingUploads = true
+                    } label: {
+                        Label("上传任务", systemImage: "arrow.up.circle")
+                    }
+                    Button {
+                        showingSaved = true
+                    } label: {
+                        Label("已下载文件", systemImage: "arrow.down.circle")
+                    }
+                } label: {
+                    Image(systemName: "tray.full")
+                }
+            }
+            ToolbarItem(placement: .navigationBarTrailing) {
                 Button {
                     name = ""
                     creating = true
@@ -103,6 +122,12 @@ struct DrivesView: View {
         }
         .sheet(isPresented: $showingProxy) {
             ProxySettingsView()
+        }
+        .sheet(isPresented: $showingUploads) {
+            UploadsView()
+        }
+        .sheet(isPresented: $showingSaved) {
+            SavedFilesView()
         }
         .alert("新建驱动器", isPresented: $creating) {
             TextField("名称", text: $name)
@@ -146,7 +171,11 @@ struct DrivesView: View {
         } message: {
             Text("这会把整个 Telegram 频道删掉，里面的文件在其他设备上也会消失。")
         }
-        .task { model.refreshDrives() }
+        .task {
+            model.refreshDrives()
+            model.reloadSaved()
+            model.reloadUploadHistory()
+        }
     }
 
     private var deleteTitle: String {
@@ -216,6 +245,38 @@ private struct GroupRow: View {
     }
 }
 
+/// How the file list is ordered.
+///
+/// Its own type so the menu, the label and the comparison stay in one place: a sort applied in two
+/// branches (the tree and the flat list) has to be the same sort in both.
+enum FileSort: String, CaseIterable, Identifiable {
+    case dateNewest
+    case dateOldest
+    case nameAscending
+    case nameDescending
+    case sizeLargest
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .dateNewest: return "最新优先"
+        case .dateOldest: return "最早优先"
+        case .nameAscending: return "名称 A→Z"
+        case .nameDescending: return "名称 Z→A"
+        case .sizeLargest: return "体积从大到小"
+        }
+    }
+
+    var symbol: String {
+        switch self {
+        case .dateNewest, .dateOldest: return "calendar"
+        case .nameAscending, .nameDescending: return "textformat"
+        case .sizeLargest: return "arrow.up.arrow.down.square"
+        }
+    }
+}
+
 struct FilesView: View {
     let drive: DriveSnapshot
     @EnvironmentObject private var model: AppModel
@@ -235,6 +296,19 @@ struct FilesView: View {
     @State private var renameTarget: GroupSnapshot?
     @State private var renameText = ""
 
+    /// Search text. Non-empty switches the list to a flat result list, because a hit buried under a
+    /// collapsed branch is not an answer to what the user typed.
+    @State private var searchText = ""
+    @State private var sortOrder: FileSort = .dateNewest
+    /// Large-thumbnail grid instead of the row list. Kept as a view switch rather than a separate
+    /// screen: the same rows, filtered the same way, only drawn bigger.
+    @State private var gridMode = false
+    /// Show only files this device has downloaded.
+    @State private var savedOnly = false
+    /// The file opened from the list, handed to Quick Look.
+    @State private var previewPath: String?
+    @State private var showingClearCache = false
+
     /// Paths whose subfolders are hidden.
     ///
     /// Kept here rather than in the model because it is pure presentation: nothing outside this
@@ -247,15 +321,142 @@ struct FilesView: View {
     /// Groups for this drive, rebuilt by the model whenever its files change.
     private var groups: [GroupSnapshot] { model.groups(for: drive.chatId) }
 
-    /// The groups that are actually drawn, with anything under a collapsed parent removed.
+    /// One drawable row: a folder, or a file, in the order the tree reads.
+    enum TreeRow: Identifiable {
+        case folder(GroupSnapshot)
+        case file(FileSnapshot)
+
+        var id: String {
+            switch self {
+            case .folder(let group): return "f:\(group.path)"
+            case .file(let file): return "m:\(file.messageId)"
+            }
+        }
+    }
+
+    /// Whether the list is drawn as a tree (folders with their content beneath) or as a flat grid.
     ///
-    /// Filtered by prefix rather than by walking the tree: a nested path's every ancestor is itself
-    /// a prefix of its path, so one pass over the list is enough and cannot disagree with the
-    /// indentation, which is derived from the same `depth`.
-    private var visibleGroups: [GroupSnapshot] {
-        guard !collapsedGroups.isEmpty else { return groups }
-        return groups.filter { group in
-            !collapsedGroups.contains(where: { group.path.hasPrefix($0 + "/") })
+    /// Searching always goes flat: a hit three levels down is what the user asked for, and burying
+    /// it under two collapsed folders would hide the answer they typed for.
+    private var showingTree: Bool {
+        searchText.isEmpty && !gridMode
+    }
+
+    /// Every file, filtered by the search field and the "saved only" switch, in the chosen order.
+    private var flatFiles: [FileSnapshot] {
+        var rows = files
+        if savedOnly { rows = rows.filter { $0.localPath != nil } }
+        let needle = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if !needle.isEmpty {
+            rows = rows.filter {
+                $0.fileName.lowercased().contains(needle) ||
+                $0.folderPath.lowercased().contains(needle)
+            }
+        }
+        return sorted(rows)
+    }
+
+    /// Applies the chosen order, once, so the tree and the flat list cannot disagree.
+    private func sorted(_ rows: [FileSnapshot]) -> [FileSnapshot] {
+        switch sortOrder {
+        case .dateNewest:
+            return rows.sorted { $0.messageId > $1.messageId }
+        case .dateOldest:
+            return rows.sorted { $0.messageId < $1.messageId }
+        case .nameAscending:
+            return rows.sorted {
+                $0.fileName.localizedStandardCompare($1.fileName) == .orderedAscending
+            }
+        case .nameDescending:
+            return rows.sorted {
+                $0.fileName.localizedStandardCompare($1.fileName) == .orderedDescending
+            }
+        case .sizeLargest:
+            return rows.sorted { $0.sizeBytes > $1.sizeBytes }
+        }
+    }
+
+    /// The files whose manifest names exactly [path]. Nil is the drive root.
+    private func directFiles(in path: String?) -> [FileSnapshot] {
+        let wanted = path ?? ""
+        let here = files.filter { $0.folderPath == wanted }
+        return sorted(savedOnly ? here.filter { $0.localPath != nil } : here)
+    }
+
+    /// The parent of a group path, or nil at the top level.
+    private func parentOf(_ path: String) -> String? {
+        guard let slash = path.lastIndex(of: "/") else { return nil }
+        let parent = String(path[path.startIndex..<slash])
+        return parent.isEmpty ? nil : parent
+    }
+
+    /// The tree, flattened depth-first, with each folder followed immediately by its own content.
+    ///
+    /// This is the fix for "the subfolders do not sit under their parent": the rows used to be two
+    /// separate flat lists - every folder, then every file - so expanding a folder pushed its
+    /// children away from the files they belong to. Here a folder, its subfolders and its own files
+    /// are adjacent by construction, and a collapsed branch simply stops the walk.
+    private var treeRows: [TreeRow] {
+        level(parent: nil)
+    }
+
+    private func level(parent: String?) -> [TreeRow] {
+        let folders = groups
+            .filter { parentOf($0.path) == parent }
+            .sorted { $0.displayName.localizedStandardCompare($1.displayName) == .orderedAscending }
+        var rows: [TreeRow] = []
+        for folder in folders {
+            rows.append(.folder(folder))
+            if collapsedGroups.contains(folder.path) { continue }
+            rows.append(contentsOf: level(parent: folder.path))
+        }
+        rows.append(contentsOf: directFiles(in: parent).map { TreeRow.file($0) })
+        return rows
+    }
+
+    /// Flips one branch without touching the others.
+    private func toggleFold(_ path: String) {
+        if collapsedGroups.contains(path) {
+            collapsedGroups.remove(path)
+        } else {
+            collapsedGroups.insert(path)
+        }
+    }
+
+    /// One file row with its long-press menu, wherever the list draws it.
+    ///
+    /// Written once because three call sites draw the same row - the tree, the flat search result
+    /// and the "saved only" list - and a menu that only some of them had was the same file behaving
+    /// differently depending on how you reached it.
+    @ViewBuilder
+    private func fileRow(_ file: FileSnapshot) -> some View {
+        FileRow(file: file)
+            .id(file.messageId)
+            .contextMenu {
+                Button { openFile(file) } label: {
+                    Label(isSaved(file) ? "打开" : "下载并打开",
+                          systemImage: isSaved(file) ? "eye" : "arrow.down.circle")
+                }
+                Button(role: .destructive) {
+                    confirmDelete = [file]
+                    showingConfirmDelete = true
+                } label: {
+                    Label("删除", systemImage: "trash")
+                }
+            }
+    }
+
+    private func isSaved(_ file: FileSnapshot) -> Bool {
+        if let path = file.localPath, !path.isEmpty { return true }
+        return false
+    }
+
+    /// Opens a file this device already holds, or starts the download that will let it.
+    private func openFile(_ file: FileSnapshot) {
+        if let path = file.localPath, !path.isEmpty {
+            previewPath = path
+        } else {
+            model.download(file)
         }
     }
 
@@ -278,14 +479,12 @@ struct FilesView: View {
         return groups.first(where: { $0.path == selected })?.displayName ?? selected
     }
 
-    /// The files under the current selection.
-    ///
-    /// A group shows its own files and those of its subfolders: "Photos" selected must not hide
-    /// "Photos/2024", or the tree would look like it had lost content two levels down.
+    /// The files the list is actually drawing, for the empty state and the header count.
     private var visibleFiles: [FileSnapshot] {
-        guard let selected = selectedGroup else { return files }
-        return files.filter { file in
-            file.folderPath == selected || file.folderPath.hasPrefix(selected + "/")
+        guard showingTree else { return flatFiles }
+        return treeRows.compactMap { row in
+            if case .file(let file) = row { return file }
+            return nil
         }
     }
 
@@ -308,71 +507,6 @@ struct FilesView: View {
                         }
                     }
                 }
-                if !groups.isEmpty {
-                    Section {
-                        // "全部" first, then the tree. Selecting a row filters rather than pushes:
-                        // the whole drive is already loaded, so a second screen would only add a
-                        // back button and a reload for the same rows.
-                        GroupRow(name: "全部文件", path: nil,
-                                 count: files.count,
-                                 selected: selectedGroup == nil) {
-                            selectedGroup = nil
-                        }
-                        ForEach(visibleGroups, id: \.path) { group in
-                            GroupRow(name: group.displayName,
-                                     path: group.path,
-                                     // The subtree total, not the direct count: a folder holding
-                                     // only subfolders read as 0 and looked empty, which is what
-                                     // "the folder counts are wrong" meant. Kotlin Int arrives as
-                                     // Int32; the row draws Int.
-                                     count: Int(group.totalFileCount),
-                                     depth: Int(group.depth),
-                                     selected: selectedGroup == group.path,
-                                     collapsible: hasChildren(group.path),
-                                     collapsed: collapsedGroups.contains(group.path),
-                                     toggleFold: {
-                                         // A set insert/remove rather than a Bool per group: the
-                                         // default has to be "open", so absence has to mean
-                                         // expanded and only the closed branches are remembered.
-                                         if collapsedGroups.contains(group.path) {
-                                             collapsedGroups.remove(group.path)
-                                         } else {
-                                             collapsedGroups.insert(group.path)
-                                         }
-                                     }) {
-                                selectedGroup = group.path
-                            }
-                            .contextMenu {
-                                Button {
-                                    renameTarget = group
-                                    renameText = group.displayName
-                                } label: {
-                                    Label("重命名", systemImage: "pencil")
-                                }
-                                Button(role: .destructive) {
-                                    model.deleteGroup(chatId: drive.chatId, path: group.path) { message in
-                                        if let message { model.lastError = message }
-                                        if selectedGroup == group.path { selectedGroup = nil }
-                                    }
-                                } label: {
-                                    Label("删除分组", systemImage: "trash")
-                                }
-                            }
-                        }
-                    } header: {
-                        HStack {
-                            Text("分组")
-                            Spacer()
-                            Button {
-                                newGroupName = ""
-                                showingNewGroup = true
-                            } label: {
-                                Image(systemName: "folder.badge.plus")
-                            }
-                            .buttonStyle(.plain)
-                        }
-                    }
-                }
                 if model.isIndexing(drive.chatId) {
                     Section {
                         HStack(spacing: 8) {
@@ -382,35 +516,89 @@ struct FilesView: View {
                                 .foregroundStyle(.secondary)
                         }
                     } footer: {
-                        Text("分组与数量会随着读取补全，读到频道最后一条为止。")
+                        Text("读完后会写入本地缓存，下次打开直接显示，不再重新扫描。")
                             .font(.caption2)
                     }
                 }
                 Section {
-                    ForEach(visibleFiles, id: \.messageId) { file in
-                        FileRow(file: file)
-                            .id(file.messageId)
-                            .contextMenu {
-                                Button {
-                                    model.download(file)
-                                } label: {
-                                    Label("打开 / 下载", systemImage: "arrow.down.circle")
+                    if showingTree {
+                        // One row per folder and per file, in tree order. This is the whole point of
+                        // the rewrite: a folder's own files sit immediately under it instead of in a
+                        // separate flat list at the bottom of the screen.
+                        ForEach(treeRows) { row in
+                            switch row {
+                            case .folder(let group):
+                                GroupRow(name: group.displayName,
+                                         path: group.path,
+                                         count: Int(group.totalFileCount),
+                                         depth: Int(group.depth),
+                                         selected: selectedGroup == group.path,
+                                         collapsible: hasChildren(group.path),
+                                         collapsed: collapsedGroups.contains(group.path),
+                                         toggleFold: { toggleFold(group.path) }) {
+                                    // Tapping the row both opens the branch and makes it the upload
+                                    // target, so "upload into this folder" is one tap, not two.
+                                    if collapsedGroups.contains(group.path) {
+                                        collapsedGroups.remove(group.path)
+                                    }
+                                    selectedGroup = group.path
                                 }
-                                Button(role: .destructive) {
-                                    // Deliberately two steps. Deleting removes the message from
-                                    // Telegram for every device, so a long press alone must not
-                                    // be able to do it.
-                                    confirmDelete = [file]
-                                    showingConfirmDelete = true
-                                } label: {
-                                    Label("删除", systemImage: "trash")
+                                .contextMenu {
+                                    Button {
+                                        renameTarget = group
+                                        renameText = group.displayName
+                                    } label: {
+                                        Label("重命名", systemImage: "pencil")
+                                    }
+                                    Button(role: .destructive) {
+                                        model.deleteGroup(chatId: drive.chatId, path: group.path) { message in
+                                            if let message { model.lastError = message }
+                                            if selectedGroup == group.path { selectedGroup = nil }
+                                        }
+                                    } label: {
+                                        Label("删除分组", systemImage: "trash")
+                                    }
                                 }
+                            case .file(let file):
+                                fileRow(file)
                             }
+                        }
+                    } else if gridMode {
+                        LazyVGrid(
+                            columns: [GridItem(.adaptive(minimum: 96), spacing: 10)],
+                            spacing: 10
+                        ) {
+                            ForEach(visibleFiles, id: \.messageId) { file in
+                                FileTile(
+                                    file: file,
+                                    open: { openFile(file) },
+                                    download: { model.download(file) }
+                                )
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    } else {
+                        ForEach(visibleFiles, id: \.messageId) { file in
+                            fileRow(file)
+                        }
                     }
-                    if nextFrom != 0 {
+                    if nextFrom != 0 && !gridMode {
                         ProgressView()
                             .frame(maxWidth: .infinity)
                             .task { loadMore() }
+                    }
+                } header: {
+                    HStack {
+                        Text(selectedGroupName.isEmpty ? "全部文件" : selectedGroupName)
+                        Spacer()
+                        if savedOnly {
+                            Image(systemName: "arrow.down.circle.fill")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                        }
+                        Text("\(visibleFiles.count)")
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
                     }
                 }
             }
@@ -430,7 +618,74 @@ struct FilesView: View {
             }
         }
         .navigationTitle(drive.title)
+        // Always visible, not scrolled away with the list: filtering a drive of several thousand
+        // files is the main reason to reach for it, and that is exactly when the top of the list is
+        // far off screen.
+        .searchable(
+            text: $searchText,
+            placement: .navigationBarDrawer(displayMode: .always),
+            prompt: "搜索文件名或分组"
+        )
+        .sheet(isPresented: Binding(
+            get: { previewPath != nil },
+            set: { if !$0 { previewPath = nil } }
+        )) {
+            if let previewPath {
+                QuickLookPreview(url: URL(fileURLWithPath: previewPath))
+                    .ignoresSafeArea()
+            }
+        }
+        .confirmationDialog(
+            "清除本地缓存？",
+            isPresented: $showingClearCache,
+            titleVisibility: .visible
+        ) {
+            Button("清除", role: .destructive) {
+                model.clearCachedListings {}
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("只清掉本地保存的列表和分组结构，不会删除已经下载到这台设备的文件。下次打开频道会重新扫描一次。")
+        }
         .toolbar {
+            ToolbarItem(placement: .navigationBarTrailing) {
+                // Everything that changes how the same rows are shown, plus the two explicit
+                // refresh paths: "刷新最新" is one search of the newest page, "重新扫描频道" is the
+                // only action that walks the whole channel again.
+                Menu {
+                    Picker("排序", selection: $sortOrder) {
+                        ForEach(FileSort.allCases) { order in
+                            Label(order.label, systemImage: order.symbol).tag(order)
+                        }
+                    }
+                    Toggle(isOn: $gridMode) {
+                        Label("大缩略图", systemImage: "square.grid.2x2")
+                    }
+                    Toggle(isOn: $savedOnly) {
+                        Label("只看已下载", systemImage: "arrow.down.circle")
+                    }
+                    Divider()
+                    Button {
+                        model.refreshHead(drive.chatId)
+                    } label: {
+                        Label("刷新最新", systemImage: "arrow.clockwise")
+                    }
+                    Button {
+                        model.rescanIndex(drive.chatId)
+                    } label: {
+                        Label("重新扫描频道", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .disabled(model.isIndexing(drive.chatId))
+                    Divider()
+                    Button(role: .destructive) {
+                        showingClearCache = true
+                    } label: {
+                        Label("清除本地缓存", systemImage: "trash.slash")
+                    }
+                } label: {
+                    Image(systemName: "line.3.horizontal.decrease.circle")
+                }
+            }
             ToolbarItem(placement: .primaryAction) {
                 // Two entry points on purpose. A single `fileImporter` can only ever open the
                 // Files browser: photo-library items are not files, so the album was unreachable
@@ -798,6 +1053,78 @@ private struct FileRow: View {
 ///
 /// The image is whatever the row already fetched, so opening this is instant; nothing is
 /// downloaded until the user asks for the file itself.
+/// One cell of the large-thumbnail grid.
+///
+/// A sibling of [FileRow] rather than a mode inside it: a row is a horizontal strip with an action
+/// button on the right, and squeezing that into a 96pt cell is what makes grid views read like a
+/// squeezed list. This draws the picture big, the name under it, and keeps the same tap targets.
+private struct FileTile: View {
+    let file: FileSnapshot
+    let open: () -> Void
+    let download: () -> Void
+    @EnvironmentObject private var model: AppModel
+    @State private var thumbnail: UIImage?
+
+    private var isSaved: Bool {
+        if let path = file.localPath, !path.isEmpty { return true }
+        return false
+    }
+
+    var body: some View {
+        Button(action: open) {
+            VStack(alignment: .leading, spacing: 4) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8)
+                        .fill(Color.secondary.opacity(0.12))
+                    if let thumbnail {
+                        Image(uiImage: thumbnail)
+                            .resizable()
+                            .aspectRatio(contentMode: .fill)
+                            .clipShape(RoundedRectangle(cornerRadius: 8))
+                    } else {
+                        Image(systemName: isSaved ? "arrow.down.circle.fill" : "doc")
+                            .font(.title2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .frame(height: 96)
+                .clipped()
+                HStack(spacing: 3) {
+                    if file.encrypted {
+                        Image(systemName: file.locked ? "lock.slash" : "lock.fill")
+                            .font(.caption2)
+                            .foregroundStyle(file.locked ? Color.orange : Color.secondary)
+                    }
+                    Text(file.fileName)
+                        .font(.caption2)
+                        .lineLimit(1)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .contextMenu {
+            if isSaved {
+                Button(action: open) {
+                    Label("打开", systemImage: "eye")
+                }
+            } else {
+                Button(action: download) {
+                    Label("下载", systemImage: "arrow.down.circle")
+                }
+            }
+        }
+        .task {
+            guard thumbnail == nil, file.wantsThumbnail else { return }
+            // Same request the row makes, and TDLib serves the second one from its own cache.
+            model.thumbnail(chatId: file.chatId, messageId: file.messageId) { data in
+                if let data, let image = UIImage(data: data) {
+                    thumbnail = image
+                }
+            }
+        }
+    }
+}
+
 private struct FileDetailView: View {
     let file: FileSnapshot
     let thumbnail: UIImage?
@@ -896,6 +1223,9 @@ private struct FileDetailView: View {
     /// Read from the model rather than held in `@State` so reopening the sheet - or opening a
     /// second sheet for the same file - does not start out believing nothing was downloaded.
     private var downloadedPath: String? {
+        // The saved copy travels with the row now, so a file downloaded in an earlier launch still
+        // opens here: the live download map only knows about transfers of this session.
+        if let path = file.localPath, !path.isEmpty { return path }
         model.downloads.first {
             $0.remoteFileId == file.remoteFileId && $0.isCompleted && !$0.localPath.isEmpty
         }?.localPath

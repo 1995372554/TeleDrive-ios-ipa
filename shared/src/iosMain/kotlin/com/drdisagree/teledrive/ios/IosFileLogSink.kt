@@ -43,11 +43,39 @@ class IosFileLogSink(private val path: String) : LogSink {
     @Volatile
     private var written: Long = -1L
 
+    /**
+     * The last line written, and how many identical ones followed it.
+     *
+     * A verbose session repeats whole lines - the same update, the same "nothing to do" per drive -
+     * and a report where ninety percent of the lines are the same sentence is harder to read than a
+     * short one. Repeats are counted and written once as a summary instead of once each.
+     */
+    private var lastKey: String? = null
+    private var repeated = 0
+
     override fun write(level: Char, tag: String, message: String, throwable: Throwable?) {
         // One failure disables the sink: a full disk or a removed container would otherwise make
         // every log call retry an open that cannot succeed.
         if (failed) return
+        val key = buildString {
+            append(level)
+            append(tag)
+            append('\u0000')
+            append(message)
+            if (throwable != null) append(throwable::class.simpleName)
+        }
+        if (key == lastKey) {
+            repeated++
+            return
+        }
         val text = buildString {
+            if (repeated > 0) {
+                append("       ... 上一行重复 ")
+                append(repeated)
+                append(" 次\n")
+                repeated = 0
+            }
+            lastKey = key
             append(timestamp())
             append(' ')
             append(level)
@@ -110,7 +138,9 @@ class IosFileLogSink(private val path: String) : LogSink {
                 written = size
                 return
             }
-            val keep = minOf(MAX_BYTES / 2, size).toInt()
+            // Keep the newest 60%, not half: the cap is small now, so trimming to half would cut
+            // again after a few hundred lines and turn every write into a rewrite.
+            val keep = minOf(MAX_BYTES * 6 / 10, size).toInt()
             val tail = readTailBytes(keep) ?: return
             writeBytesAtomically(tail)
             written = tail.size.toLong()
@@ -125,10 +155,11 @@ class IosFileLogSink(private val path: String) : LogSink {
         /**
          * Ceiling for the on-disk log.
          *
-         * Two megabytes holds roughly a day of ordinary use with verbose logging on, which is the
-         * window a failure report needs; beyond it the older lines are what get dropped.
+         * A quarter of the two megabytes this used to allow. The file is meant to be read by a
+         * person, and 180k lines is not: at 384 KiB an ordinary session's problems still fit, and
+         * the trimmed file stays something you can scroll and search on a phone.
          */
-        const val MAX_BYTES: Long = 2L * 1024L * 1024L
+        const val MAX_BYTES: Long = 384L * 1024L
     }
 
     /** The last [keep] bytes of the file, or null when it cannot be read. */

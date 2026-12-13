@@ -10,6 +10,7 @@ import com.drdisagree.teledrive.core.crypto.RootKeyTdlibDatabaseKeyProvider
 import com.drdisagree.teledrive.core.files.DatabaseWiper
 import com.drdisagree.teledrive.core.files.IosStorageDirectories
 import com.drdisagree.teledrive.core.telegram.RemoteDocument
+import com.drdisagree.teledrive.core.telegram.MessageChange
 import com.drdisagree.teledrive.core.telegram.StorageChannel
 import com.drdisagree.teledrive.core.telegram.TelegramAuthState
 import com.drdisagree.teledrive.core.telegram.TelegramClient
@@ -36,6 +37,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -94,6 +96,22 @@ class IosAppFacade(
          * ends: 200 pages is twenty thousand files, well past any drive that fits in a channel.
          */
         const val MAX_SCAN_PAGES: Int = 200
+
+        /**
+         * How many messages one head refresh asks for.
+         *
+         * Fifty is one screenful and change: the point is to confirm the newest rows and pick up
+         * what another device added, not to page. Bigger pages cost the same search but more decode.
+         */
+        const val HEAD_PAGE_SIZE: Int = 50
+
+        /**
+         * How long a burst of updates is allowed to collect before one refresh runs.
+         *
+         * Uploading ten photos sends ten updates; refreshing on each would spend ten searches to
+         * learn something one search answers.
+         */
+        const val HEAD_REFRESH_DELAY_MS: Long = 1_500L
 
         /** Lower-case hex digits, used to spell a random file id the way the JVM entities do. */
         const val HEX: String = "0123456789abcdef"
@@ -236,6 +254,23 @@ class IosAppFacade(
     private val cache = IosDriveCache(directories)
 
     /**
+     * The files this device has already downloaded, so reopening a drive does not offer to fetch
+     * them again.
+     *
+     * Kept apart from [cache] on purpose: the drive cache is what the channel says and is dropped
+     * whenever the user refreshes the listing, while a saved file stays saved across that refresh.
+     */
+    private val downloads = IosDownloadHistory(directories)
+
+    /**
+     * The uploads that already ended, so a failure survives closing the panel or relaunching.
+     *
+     * Written from [updateUpload], which is the one place an upload reaches a terminal state, so
+     * nothing can finish without being recorded.
+     */
+    private val uploadRecords = IosUploadHistory(directories)
+
+    /**
      * The drive index, which turns "list this channel" into one download.
      *
      * Telegram has no enumerate call, so a drive is normally read a screenful at a time and a large
@@ -300,6 +335,18 @@ class IosAppFacade(
      */
     private var drivesRefreshRunning = false
 
+    /**
+     * Drives whose message changes are already being listened to.
+     *
+     * One collector per drive, added the first time that drive is shown. Telegram pushes a single
+     * message update for a file another device uploaded, which is enough to refresh that one row;
+     * without this the list only learned about new files by walking the whole channel again.
+     */
+    private val watchedChats = mutableSetOf<Long>()
+
+    /** Debounced head refreshes, one per drive, keyed by chat id. */
+    private val pendingHeadRefresh = mutableMapOf<Long, Job>()
+
     /** Latest values, so a late observer does not start from a blank screen. */
     fun currentAuth(): AuthSnapshot = _auth.value
     fun currentConnection(): ConnectionSnapshot = _connection.value
@@ -342,6 +389,9 @@ class IosAppFacade(
 
     private fun publishDrives(list: List<DriveSnapshot>) {
         _drives.value = list
+        // Every drive that reaches the screen gets a change listener, so a file added from another
+        // client arrives as one row instead of as a reason to walk the channel again.
+        list.forEach { drive -> watchDrive(drive.chatId) }
         dispatch { it.onDrivesChanged(list) }
     }
 
@@ -1555,9 +1605,35 @@ class IosAppFacade(
      * redraw a number the list can read on its own next tick.
      */
     fun indexDrive(chatId: Long, onResult: (String?) -> Unit) {
+        indexDrive(chatId, false, onResult)
+    }
+
+    /**
+     * A scan the user asked for, which walks the channel even when the cache looks complete.
+     *
+     * The complete-cache shortcut below is right for the automatic path - it is what stops every
+     * visit from re-reading thousands of messages - but it is wrong for a manual refresh, where the
+     * whole point is to distrust what is on disk.
+     */
+    fun rescanDrive(chatId: Long, onResult: (String?) -> Unit) {
+        indexDrive(chatId, true, onResult)
+    }
+
+    fun indexDrive(chatId: Long, force: Boolean, onResult: (String?) -> Unit) {
         if (_indexScans.value[chatId]?.running == true) {
             deliver { onResult(null) }
             return
+        }
+        // Opening a drive that is already fully cached must not cost a walk. The listing on disk is
+        // the whole channel as of the last scan; new files arrive through the live message updates
+        // wired in [watchDrive], and a user who suspects otherwise has [rescanDrive].
+        if (!force) {
+            val cached = cache.loadPage(chatId)
+            if (cached != null && cached.complete) {
+                SafeLog.d(TAG, "index $chatId: cache complete (${cached.files.size} files), skipping scan")
+                deliver { onResult(null) }
+                return
+            }
         }
         publishScan(IndexScanSnapshot(chatId = chatId, scanned = 0, done = false, running = true))
         scope.launch {
@@ -1633,8 +1709,238 @@ class IosAppFacade(
     /** How far the scan of [chatId] has got, or null when it has never run. */
     fun currentIndexScan(chatId: Long): IndexScanSnapshot? = _indexScans.value[chatId]
 
+    /**
+     * What this device already holds for [chatId], so the shell can decide whether to scan at all.
+     *
+     * Synchronous and local: the drive list draws from this before Telegram answers, and the list
+     * screen uses [DriveCacheState.complete] to skip the walk it used to start on every visit.
+     */
+    fun cacheState(chatId: Long): DriveCacheState {
+        val page = cache.loadPage(chatId)
+        val scan = _indexScans.value[chatId]
+        val saved = downloads.load().values.count { it.chatId == chatId }
+        return DriveCacheState(
+            chatId = chatId,
+            cached = page != null,
+            complete = page?.complete ?: false,
+            fileCount = page?.files?.size ?: 0,
+            cachedAtSeconds = page?.cachedAtSeconds ?: 0L,
+            savedCount = saved,
+            scanning = scan?.running ?: false,
+            scanned = scan?.scanned ?: 0,
+        )
+    }
+
+    /**
+     * Re-reads only the newest page of [chatId] and merges it into what is on screen.
+     *
+     * This is the cheap refresh: one search, no walk, and it is what a pull-to-refresh and the live
+     * message update both use. Rows older than the page are kept untouched, so a long drive does not
+     * collapse to fifty files every time something is uploaded elsewhere.
+     */
+    fun refreshHead(chatId: Long, onResult: (String?) -> Unit) {
+        scope.launch {
+            val result = runCatching { refreshHeadNow(chatId) }
+            val failure = result.exceptionOrNull()
+            if (failure != null) SafeLog.w(TAG, "head refresh for $chatId failed", failure)
+            deliver { onResult(failure?.message ?: failure?.let { it::class.simpleName }) }
+        }
+    }
+
+    /** Every file this device has kept, newest first, including ones no longer in any drive. */
+    fun savedFiles(): List<SavedFile> = downloads.load().values
+        .sortedByDescending { it.completedAtSeconds }
+        .map {
+            SavedFile(
+                remoteFileId = it.remoteFileId,
+                fileName = it.fileName,
+                localPath = it.localPath,
+                sizeBytes = it.sizeBytes,
+                completedAtSeconds = it.completedAtSeconds,
+                chatId = it.chatId,
+            )
+        }
+
+    /** Forgets one saved file and deletes the copy, leaving the drive's row alone. */
+    fun deleteSavedFile(remoteFileId: String, onResult: (String?) -> Unit) {
+        val record = downloads.record(remoteFileId)
+        if (record == null) {
+            deliver { onResult(null) }
+            return
+        }
+        runCatching { removeFile(record.localPath) }
+            .onFailure { SafeLog.w(TAG, "could not delete ${record.localPath}", it) }
+        downloads.forget(listOf(remoteFileId))
+        _files.value[record.chatId]?.let { rows -> publishFiles(record.chatId, rows) }
+        deliver { onResult(null) }
+    }
+
+    fun clearSavedFiles(onResult: (String?) -> Unit) {
+        val records = downloads.load().values.toList()
+        records.forEach { record ->
+            runCatching { removeFile(record.localPath) }
+                .onFailure { SafeLog.w(TAG, "could not delete ${record.localPath}", it) }
+        }
+        downloads.clear()
+        _files.value.keys.toList().forEach { chatId ->
+            val rows = _files.value[chatId].orEmpty()
+            if (rows.any { it.localPath != null }) publishFiles(chatId, rows)
+        }
+        deliver { onResult(null) }
+    }
+
+    /**
+     * Drops every cached listing and count, so the next visit rebuilds from the channel.
+     *
+     * Saved files are deliberately untouched: "clear the cache" is about what this device thinks
+     * the channel holds, not about what the user downloaded.
+     */
+    fun clearCachedListings(onResult: (String?) -> Unit) {
+        scope.launch {
+            runCatching {
+                _files.value.keys.toList().forEach { chatId -> cache.dropPage(chatId) }
+                cache.clearDrives()
+            }.onFailure { SafeLog.w(TAG, "could not clear the cached listings", it) }
+            deliver { onResult(null) }
+        }
+    }
+
+    /** Uploads that already finished, newest first, including failures from previous launches. */
+    fun uploadHistory(): List<UploadRecord> = uploadRecords.load()
+
+    fun dismissUploadRecord(localId: String) {
+        uploadRecords.remove(localId)
+    }
+
+    fun clearUploadHistory(onResult: (String?) -> Unit) {
+        uploadRecords.clear()
+        deliver { onResult(null) }
+    }
+
+    /**
+     * Re-sends an upload from the history, keeping its local id.
+     *
+     * Keeping the id is what makes one file read as one row rather than as a trail of attempts: the
+     * history replaces its own entry, and the live list matches the retried row to the panel the
+     * user is looking at.
+     */
+    fun retryRecordedUpload(localId: String, onResult: (String?) -> Unit) {
+        val record = uploadRecords.load().firstOrNull { it.localId == localId }
+        if (record == null) {
+            deliver { onResult("这条上传记录已经不在了。") }
+            return
+        }
+        if (!fileExists(record.localPath)) {
+            deliver { onResult("原文件已被清理，请重新选择后再上传。") }
+            return
+        }
+        uploadFile(
+            localId = record.localId,
+            localPath = record.localPath,
+            fileName = record.fileName,
+            mimeType = mimeTypeOf(record.fileName),
+            width = 0,
+            height = 0,
+            durationSeconds = 0,
+            chatId = record.chatId,
+            folderPath = record.folderPath,
+            onResult = onResult,
+        )
+    }
+
     private fun publishScan(scan: IndexScanSnapshot) {
         _indexScans.value = _indexScans.value + (scan.chatId to scan)
+    }
+
+    /**
+     * Reads the newest page of [chatId] and merges it into the published rows.
+     *
+     * The merge is "replace what the page covers, keep what is older". Replacing the whole list
+     * would shrink a drive of thousands to the fifty rows of one response every time another device
+     * added a file, which is the flicker this exists to avoid.
+     */
+    private suspend fun refreshHeadNow(chatId: Long) {
+        val fetched = client.fetchDocuments(chatId, 0L, HEAD_PAGE_SIZE)
+        // The page feeds the index accumulator as well: without it the end of this read cannot
+        // refresh the channel's bookkeeping file, and the next cold start would read a stale index.
+        index.note(chatId, fetched.documents)
+        val documents = fetched.documents.filterNot { isInternalDocument(it) }
+        // A page holding nothing but the bookkeeping messages says nothing about the files; writing
+        // it would empty a drive that is merely holding a fresh backup at the top.
+        if (documents.isEmpty() && fetched.documents.isNotEmpty()) return
+        val head = documents.map { document -> snapshotOf(document) }
+        val headOldest = head.minOfOrNull { it.messageId } ?: 0L
+        val existing = _files.value[chatId].orEmpty()
+        val kept = if (headOldest <= 0L) existing else existing.filter { it.messageId < headOldest }
+        val merged = (head + kept).distinctBy { it.messageId }
+        publishFiles(chatId, merged)
+
+        val cached = cache.loadPage(chatId)
+        val cachedOlder = cached?.files.orEmpty()
+            .filter { headOldest <= 0L || it.messageId < headOldest }
+        cache.storePage(
+            chatId,
+            IosDriveCache.CachedPage(
+                chatId = chatId,
+                newestMessageId = merged.maxOfOrNull { it.messageId } ?: 0L,
+                oldestMessageId = merged.minOfOrNull { it.messageId } ?: 0L,
+                // A cache that was complete stays complete: this read only replaced its head.
+                complete = cached?.complete ?: (fetched.nextFromMessageId == 0L),
+                cachedAtSeconds = currentTimeSeconds(),
+                files = documents.map { document ->
+                    document.toCached(
+                        isSealedCaption(document.caption),
+                        manifestOf(document.caption)?.folderPath.orEmpty(),
+                    )
+                } + cachedOlder,
+            ),
+        )
+    }
+
+    /**
+     * Starts listening for changes in [chatId], once per drive.
+     *
+     * Telegram's update stream is the only way this build hears about a file another client added
+     * or deleted without asking the server for the whole channel. The collector lives as long as
+     * the session, which is the same lifetime as the list it keeps fresh.
+     */
+    private fun watchDrive(chatId: Long) {
+        if (!watchedChats.add(chatId)) return
+        scope.launch {
+            client.messageChanges(chatId).collect { change ->
+                when (change) {
+                    is MessageChange.Updated -> scheduleHeadRefresh(chatId)
+                    is MessageChange.Deleted -> dropRows(chatId, change.messageIds)
+                }
+            }
+        }
+    }
+
+    /**
+     * Coalesces a burst of updates into one head refresh.
+     *
+     * Uploading a folder of photos produces one update per file, and one search per file would be
+     * worse than the walk this replaced. The delay also gives Telegram time to finish writing the
+     * message before the page is read back.
+     */
+    private fun scheduleHeadRefresh(chatId: Long) {
+        pendingHeadRefresh.remove(chatId)?.cancel()
+        pendingHeadRefresh[chatId] = scope.launch {
+            delay(HEAD_REFRESH_DELAY_MS)
+            runCatching { refreshHeadNow(chatId) }
+                .onFailure { SafeLog.w(TAG, "live refresh of $chatId failed", it) }
+            pendingHeadRefresh.remove(chatId)
+        }
+    }
+
+    /** Removes rows the server reported as deleted, and keeps the cache from resurrecting them. */
+    private fun dropRows(chatId: Long, messageIds: List<Long>) {
+        if (messageIds.isEmpty()) return
+        val rows = _files.value[chatId].orEmpty()
+        val removed = messageIds.toSet()
+        val remaining = rows.filterNot { it.messageId in removed }
+        if (remaining.size != rows.size) publishFiles(chatId, remaining)
+        cache.forgetFiles(chatId, removed)
     }
 
     /** Creates an empty group so the user can upload into it before it has any files. */
@@ -1733,6 +2039,31 @@ class IosAppFacade(
                 }
             }.onSuccess {
                 val path = _downloads.value[remoteFileId]?.localPath
+                val known = knownFile(remoteFileId)
+                if (path != null) {
+                    runCatching {
+                        downloads.record(
+                            DownloadRecord(
+                                remoteFileId = remoteFileId,
+                                fileName = known?.fileName ?: path.substringAfterLast('/'),
+                                localPath = path,
+                                sizeBytes = known?.sizeBytes
+                                    ?: _downloads.value[remoteFileId]?.totalBytes
+                                    ?: 0L,
+                                completedAtSeconds = currentTimeSeconds(),
+                                chatId = known?.chatId ?: 0L,
+                            ),
+                        )
+                    }.onFailure { SafeLog.w(TAG, "could not record the download", it) }
+                    // Republished, because the row is what decides between "download" and "open":
+                    // without this the list would keep offering to fetch a file already on disk.
+                    if (known != null) {
+                        val rows = _files.value[known.chatId].orEmpty()
+                        if (rows.any { it.messageId == known.messageId }) {
+                            publishFiles(known.chatId, rows)
+                        }
+                    }
+                }
                 deliver { onResult(path, null) }
             }.onFailure { error ->
                 updateDownload(remoteFileId) { it.copy(state = DownloadState.FAILED) }
@@ -2326,8 +2657,34 @@ class IosAppFacade(
     }
 
     private fun publishFiles(chatId: Long, files: List<FileSnapshot>) {
-        _files.value = _files.value + (chatId to files)
-        dispatch { it.onFilesChanged(chatId, files) }
+        val withLocal = attachDownloaded(files)
+        _files.value = _files.value + (chatId to withLocal)
+        dispatch { it.onFilesChanged(chatId, withLocal) }
+    }
+
+    /**
+     * Stamps every row with the copy this device already holds.
+     *
+     * Done at publish time rather than inside [snapshotOf] because the answer changes for reasons
+     * the channel never hears about - a download finishing, a saved file being deleted from the
+     * Files app - and a snapshot built once at fetch time would keep saying "not downloaded".
+     */
+    private fun attachDownloaded(files: List<FileSnapshot>): List<FileSnapshot> {
+        if (files.isEmpty()) return files
+        val saved = downloads.load()
+        if (saved.isEmpty()) return files
+        return files.map { file ->
+            val record = saved[file.remoteFileId] ?: return@map file
+            if (file.localPath == record.localPath) file else file.copy(localPath = record.localPath)
+        }
+    }
+
+    /** The row for a remote file that is already on screen in some drive, if there is one. */
+    private fun knownFile(remoteFileId: String): FileSnapshot? {
+        for (rows in _files.value.values) {
+            rows.firstOrNull { it.remoteFileId == remoteFileId }?.let { return it }
+        }
+        return null
     }
 
     private fun updateUpload(localId: String, transform: (UploadSnapshot) -> UploadSnapshot) {
@@ -2351,6 +2708,26 @@ class IosAppFacade(
             transform(current)
         }
         _uploads.value = _uploads.value + (localId to next)
+        // Recorded on the transition, not on every progress tick: a terminal state is reached once,
+        // and rewriting the history file per byte would be worse than the log this is meant to help.
+        val finished = next.state == UploadState.COMPLETED ||
+            next.state == UploadState.FAILED ||
+            next.state == UploadState.CANCELLED
+        if (finished && current?.state != next.state) {
+            uploadRecords.put(
+                UploadRecord(
+                    localId = next.localId,
+                    chatId = next.chatId,
+                    fileName = next.fileName,
+                    localPath = next.localPath,
+                    sizeBytes = next.totalBytes,
+                    state = next.state.name,
+                    message = next.message,
+                    finishedAtSeconds = currentTimeSeconds(),
+                    folderPath = next.folderPath,
+                ),
+            )
+        }
         publishUploads()
     }
 
@@ -2586,7 +2963,15 @@ data class FileSnapshot(
      * device shows up here without this build having to keep an index of its own.
      */
     val folderPath: String = "",
-    val folderId: String? = null
+    val folderId: String? = null,
+    /**
+     * The readable copy of this file on this device, or null when it has not been downloaded here.
+     *
+     * Filled from [IosDownloadHistory] when a list is published, so the shell can offer "open"
+     * instead of "download" for a file it already holds - including after a relaunch, which is what
+     * "the files I downloaded are gone" meant.
+     */
+    val localPath: String? = null,
 ) {
     /**
      * Whether asking Telegram for a preview is worth a round trip.
@@ -2621,6 +3006,35 @@ data class IndexScanSnapshot(
     val running: Boolean,
     /** The failure that stopped the walk, or null when it finished. */
     val error: String? = null
+)
+
+/**
+ * What this device already has for one drive.
+ *
+ * The list screen reads this before it decides whether to scan: a [complete] cache is a listing of
+ * the whole channel, and walking it again on every visit is exactly the wait this build removes.
+ */
+data class DriveCacheState(
+    val chatId: Long,
+    val cached: Boolean,
+    /** True when the cached listing reached the end of the channel, not just its first page. */
+    val complete: Boolean,
+    val fileCount: Int,
+    val cachedAtSeconds: Long,
+    /** Files downloaded on this device that came from [chatId]. */
+    val savedCount: Int,
+    val scanning: Boolean,
+    val scanned: Int,
+)
+
+/** One file this device has downloaded and kept, as the "saved" screen lists it. */
+data class SavedFile(
+    val remoteFileId: String,
+    val fileName: String,
+    val localPath: String,
+    val sizeBytes: Long,
+    val completedAtSeconds: Long,
+    val chatId: Long,
 )
 
 /**

@@ -298,22 +298,50 @@ final class AppModel: ObservableObject {
 
     private var indexTimers: [Int64: Timer] = [:]
 
-    /// Walks a whole drive once, so counts and groups stop describing only the first page.
+    /// Walks a drive once, but only when this device does not already hold the whole listing.
     ///
-    /// Safe to call on every appearance: the facade refuses to start a second walk of the same
-    /// drive, and a finished drive is served from the index it wrote, so the repeated calls cost
-    /// nothing after the first.
+    /// Opening a drive used to start a full channel walk every single time, which is why a large
+    /// drive re-read from the top on every visit. The cached listing is the whole channel as of the
+    /// last scan, and anything added since arrives through the live message updates the facade
+    /// keeps; a user who wants to distrust that has [rescanIndex], which is the only path that
+    /// forces the walk.
     func startIndex(_ chatId: Int64) {
         guard let facade, !indexingChats.contains(chatId) else { return }
+        let state = facade.cacheState(chatId: chatId)
+        cacheStates[chatId] = state
+        if state.complete && !state.scanning {
+            // Complete cache: the paging cursor must read "exhausted", or the list would ask for a
+            // page it is already showing.
+            nextFromByChat[chatId] = 0
+            return
+        }
+        beginIndex(chatId)
+    }
+
+    /// The explicit "re-read this channel" action, which walks even a complete cache.
+    func rescanIndex(_ chatId: Int64) {
+        guard let facade else { return }
         indexingChats.insert(chatId)
         indexScanned[chatId] = 0
-        facade.indexDrive(chatId: chatId) { [weak self] message in
-            guard let self else { return }
-            self.finishIndex(chatId, error: message)
+        facade.rescanDrive(chatId: chatId) { [weak self] message in
+            self?.finishIndex(chatId, error: message)
         }
-        // Polled on the main run loop: the facade publishes progress through a value the shell
-        // reads, and a quarter second is fast enough to look live without competing with the
-        // list's own redraws.
+        pollIndex(chatId)
+    }
+
+    private func beginIndex(_ chatId: Int64) {
+        guard let facade else { return }
+        indexingChats.insert(chatId)
+        indexScanned[chatId] = 0
+        facade.indexDrive(chatId: chatId, onResult: { [weak self] message in
+            self?.finishIndex(chatId, error: message)
+        })
+        pollIndex(chatId)
+    }
+
+    /// Polled on the main run loop: the facade publishes progress through a value the shell reads,
+    /// and a quarter second is fast enough to look live without competing with the list's redraws.
+    private func pollIndex(_ chatId: Int64) {
         indexTimers[chatId]?.invalidate()
         indexTimers[chatId] = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) {
             [weak self] _ in
@@ -330,6 +358,7 @@ final class AppModel: ObservableObject {
         indexTimers[chatId]?.invalidate()
         indexTimers[chatId] = nil
         indexingChats.remove(chatId)
+        reloadCacheState(chatId)
         if error == nil {
             // The walk published the whole channel, so the paging cursor has to read "exhausted".
             // Left at the last page's cursor, the list would ask for one more page and append rows
@@ -348,6 +377,93 @@ final class AppModel: ObservableObject {
 
     func isIndexing(_ chatId: Int64) -> Bool {
         indexingChats.contains(chatId)
+    }
+
+    // MARK: - caches, saved files, upload history
+
+    /// What this device already holds for each drive, as the facade reports it.
+    @Published var cacheStates: [Int64: DriveCacheState] = [:]
+
+    /// Files downloaded on this device, newest first.
+    @Published var savedFiles: [SavedFile] = []
+
+    /// Uploads that already finished, including failures from earlier launches.
+    @Published var uploadRecords: [UploadRecord] = []
+
+    func cacheState(_ chatId: Int64) -> DriveCacheState? {
+        cacheStates[chatId]
+    }
+
+    /// Re-reads one drive's cache state, and corrects the paging cursor when it comes back complete.
+    func reloadCacheState(_ chatId: Int64) {
+        guard let facade else { return }
+        let state = facade.cacheState(chatId: chatId)
+        cacheStates[chatId] = state
+        if state.complete && !state.scanning {
+            nextFromByChat[chatId] = 0
+        }
+    }
+
+    /// The cheap refresh: one search of the newest page, merged into what is on screen.
+    func refreshHead(_ chatId: Int64, done: (() -> Void)? = nil) {
+        facade?.refreshHead(chatId: chatId) { [weak self] message in
+            guard let self else { done?(); return }
+            if let message { self.lastError = message }
+            self.reloadCacheState(chatId)
+            done?()
+        }
+    }
+
+    func reloadSaved() {
+        savedFiles = facade?.savedFiles() ?? []
+    }
+
+    func deleteSaved(_ file: SavedFile, done: @escaping (String?) -> Void) {
+        facade?.deleteSavedFile(remoteFileId: file.remoteFileId) { [weak self] message in
+            self?.reloadSaved()
+            done?(message)
+        }
+    }
+
+    func clearSaved(done: @escaping (String?) -> Void) {
+        facade?.clearSavedFiles(onResult: { [weak self] message in
+            self?.reloadSaved()
+            done?(message)
+        })
+    }
+
+    func reloadUploadHistory() {
+        uploadRecords = facade?.uploadHistory() ?? []
+    }
+
+    func retryRecorded(_ record: UploadRecord, done: @escaping (String?) -> Void) {
+        facade?.retryRecordedUpload(localId: record.localId) { [weak self] message in
+            self?.reloadUploadHistory()
+            done?(message)
+        }
+    }
+
+    func dismissRecord(_ record: UploadRecord) {
+        facade?.dismissUploadRecord(localId: record.localId)
+        reloadUploadHistory()
+    }
+
+    func clearUploadHistory(done: @escaping (String?) -> Void) {
+        facade?.clearUploadHistory(onResult: { [weak self] message in
+            self?.reloadUploadHistory()
+            done?(message)
+        })
+    }
+
+    /// Forgets every cached listing. Saved files stay: this is about what the channel holds.
+    func clearCachedListings(done: @escaping () -> Void) {
+        facade?.clearCachedListings(onResult: { [weak self] _ in
+            guard let self else { done?() ; return }
+            self.cacheStates = [:]
+            self.nextFromByChat = [:]
+            self.reloadSaved()
+            done?()
+        })
     }
 
     /// Telegram's own preview for a file. Returns nil for anything without one.
