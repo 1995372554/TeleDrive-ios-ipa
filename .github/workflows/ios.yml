@@ -148,6 +148,9 @@ jobs:
         env:
           TELEDRIVE_PREBUILT: "1"
         run: |
+          # Teed to a file so a failure can publish its own compiler output: the step log needs a
+          # GitHub login to read, and this machine has neither a token nor API quota to spare.
+          set -o pipefail
           xcodebuild \
             -project TeleDrive.xcodeproj \
             -scheme TeleDrive \
@@ -159,7 +162,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGN_ENTITLEMENTS="" \
-            build
+            build 2>&1 | tee "$RUNNER_TEMP/build.log"
 
       - name: Package unsigned ipa
         run: |
@@ -190,4 +193,20 @@ jobs:
           gh release create "$TAG" TeleDrive-unsigned.ipa \
             --title "unsigned ipa ${GITHUB_RUN_NUMBER}" \
             --notes "Unsigned TeleDrive IPA built from ${GITHUB_SHA}." \
+            --repo "$GITHUB_REPOSITORY"
+
+      # A failed build is the one case where the log is the deliverable: without it the only way to
+      # read the compiler's complaint is the web UI, which asks for a login this machine does not have.
+      - name: Publish the build log when the build fails
+        if: failure()
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          LOG="$RUNNER_TEMP/build.log"
+          [ -f "$LOG" ] || exit 0
+          TAG="log-${GITHUB_RUN_NUMBER}"
+          cp "$LOG" build.log
+          gh release create "$TAG" build.log \
+            --title "build log ${GITHUB_RUN_NUMBER}" \
+            --notes "Compiler output of the failed build from ${GITHUB_SHA}." \
             --repo "$GITHUB_REPOSITORY"

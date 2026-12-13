@@ -1741,6 +1741,3 @@ struct FileDetailView: View {
         return formatter.string(from: date)
     }
 }
-        .fullScreenCover(isPresented: $showingPreview) {
-            MediaPreviewView(files: siblings, start: file)
-        }
