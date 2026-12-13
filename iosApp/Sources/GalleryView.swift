@@ -15,6 +15,10 @@ struct GalleryView: View {
 
     @State private var tab = 0
     @State private var previewPath: String?
+    /// The decrypted (or already-readable) video handed to the player.
+    @State private var playingPath: String?
+    /// Tiles whose download was started by a tap and should open themselves when it lands.
+    @State private var pendingOpen: Set<String> = []
 
     private var tabKey: String {
         switch tab {
@@ -107,15 +111,67 @@ struct GalleryView: View {
                     .ignoresSafeArea()
             }
         }
+        .sheet(isPresented: Binding(
+            get: { playingPath != nil },
+            set: { if !$0 { playingPath = nil } }
+        )) {
+            if let playingPath {
+                VideoPlaybackView(url: URL(fileURLWithPath: playingPath))
+                    .ignoresSafeArea()
+            }
+        }
+        // A tile that had to download first opens itself once the bytes are readable.
+        .onChange(of: downloadsSignature) { _ in
+            drainPendingOpen()
+        }
+    }
+
+    /// Movement and completion across all downloads, as one comparable string.
+    private var downloadsSignature: String {
+        model.downloads
+            .map { "\($0.remoteFileId)/\($0.transferredBytes)/\($0.localPath)/\($0.isCompleted)" }
+            .joined(separator: "|")
     }
 
     /// Opens what this device holds, or starts the download that will let it be opened. The same
     /// rule the file row uses, so a tap means one thing everywhere.
+    ///
+    /// Videos go to the player rather than to Quick Look: a sealed video had to be decrypted before
+    /// anything could read it, and the player is what can actually run the result. Photos keep the
+    /// system preview, which can zoom and share.
     private func open(_ file: FileSnapshot) {
-        if let path = file.localPath, !path.isEmpty {
-            previewPath = path
+        model.prepareView(file) { path, message in
+            if let path {
+                present(file: file, path: path)
+            } else if let message {
+                model.report(message)
+            } else {
+                pendingOpen.insert(file.remoteFileId)
+                model.download(file)
+            }
+        }
+    }
+
+    private func present(file: FileSnapshot, path: String) {
+        if file.mimeType.lowercased().hasPrefix("video/") || path.lowercased().hasSuffix(".mp4")
+            || path.lowercased().hasSuffix(".mov") {
+            playingPath = path
         } else {
-            model.download(file)
+            previewPath = path
+        }
+    }
+
+    /// Opens whichever pending tile has finished downloading.
+    private func drainPendingOpen() {
+        guard !pendingOpen.isEmpty else { return }
+        for download in model.downloads where pendingOpen.contains(download.remoteFileId) {
+            guard download.isCompleted, !download.localPath.isEmpty else { continue }
+            pendingOpen.remove(download.remoteFileId)
+            if let file = files.first(where: { $0.remoteFileId == download.remoteFileId }) {
+                present(file: file, path: download.localPath)
+            } else {
+                previewPath = download.localPath
+            }
         }
     }
 
@@ -152,6 +208,13 @@ private struct GalleryTile: View {
     @EnvironmentObject private var model: AppModel
     @State private var thumbnail: UIImage?
 
+    /// The transfer for this tile, when one is running or has stopped with a reason.
+    private var download: DownloadSnapshot? {
+        model.downloads.first {
+            $0.remoteFileId == file.remoteFileId && ($0.isDownloading || $0.isFailed)
+        }
+    }
+
     var body: some View {
         Button(action: action) {
             ZStack {
@@ -173,6 +236,20 @@ private struct GalleryTile: View {
                         .font(.title2)
                         .foregroundStyle(.white.opacity(0.9))
                         .shadow(radius: 2)
+                }
+                // A tap that started a transfer says so on the tile itself: otherwise the tile looks
+                // untouched and the tap reads as ignored.
+                if let download {
+                    Color.black.opacity(0.45)
+                    VStack(spacing: 4) {
+                        ProgressView(value: download.fraction)
+                            .progressViewStyle(.linear)
+                            .tint(.white)
+                            .frame(width: 64)
+                        Text("\(Int(download.fraction * 100))%")
+                            .font(.caption2)
+                            .foregroundStyle(.white)
+                    }
                 }
                 if file.locked {
                     VStack {

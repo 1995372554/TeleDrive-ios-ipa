@@ -1,3 +1,4 @@
+import AVKit
 import QuickLook
 import SwiftUI
 import UIKit
@@ -50,5 +51,44 @@ struct QuickLookPreview: UIViewControllerRepresentable {
             // spelled out or the protocol conformance is not seen.
             url as NSURL
         }
+    }
+}
+
+/// Plays a video from a file on disk, with the system controls.
+///
+/// Separate from [QuickLookPreview] because Quick Look is a preview: it gives a still frame and a
+/// play button, but no scrubbing worth using and no way to keep playing when the sheet is resized.
+/// A gallery exists to watch the clips in it, so taps on a video land here.
+///
+/// The URL it receives is already readable: a sealed video has been decrypted into the downloads
+/// directory before this sheet is presented. Nothing here knows about the container format.
+struct VideoPlaybackView: View {
+    let url: URL
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var player: AVPlayer
+
+    init(url: URL) {
+        self.url = url
+        _player = State(initialValue: AVPlayer(url: url))
+    }
+
+    var body: some View {
+        NavigationView {
+            VideoPlayer(player: player)
+                .ignoresSafeArea()
+                .navigationTitle(url.lastPathComponent)
+                .navigationBarTitleDisplayMode(.inline)
+                .toolbar {
+                    ToolbarItem(placement: .cancellationAction) {
+                        Button("完成") {
+                            player.pause()
+                            dismiss()
+                        }
+                    }
+                }
+        }
+        .onAppear { player.play() }
+        .onDisappear { player.pause() }
     }
 }

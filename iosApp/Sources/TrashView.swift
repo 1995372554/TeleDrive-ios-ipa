@@ -129,6 +129,25 @@ struct TrashView: View {
                     .lineLimit(1)
             }
             Spacer()
+            // On the row, not only behind a swipe: the swipe exists, but a trash screen whose only
+            // way back is a gesture the user has to discover is a screen that looks broken.
+            Button {
+                restore(entry)
+            } label: {
+                Label("恢复", systemImage: "arrow.uturn.backward")
+                    .labelStyle(.titleAndIcon)
+                    .font(.caption)
+            }
+            .buttonStyle(.borderless)
+            .tint(Color.accentColor)
+            Button(role: .destructive) {
+                pendingDelete = entry
+            } label: {
+                Image(systemName: "trash.slash")
+                    .font(.caption)
+            }
+            .buttonStyle(.borderless)
+            .tint(Color.red)
         }
         .contentShape(Rectangle())
     }

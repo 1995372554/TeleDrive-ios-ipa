@@ -898,6 +898,47 @@ final class AppModel: ObservableObject {
         facade?.cancelDownload(remoteFileId: file.remoteFileId)
     }
 
+    /// Cancels by id, for the progress row, which has no file row to point at.
+    func cancelDownload(remoteId: String) {
+        facade?.cancelDownload(remoteFileId: remoteId)
+    }
+
+    /// A path the viewer can open for [file], decrypting a sealed copy on disk when needed.
+    ///
+    /// `(nil, nil)` means "not on this device": the caller should start a download. An error means
+    /// the bytes are here but unreadable - a missing content key, most often - and is shown to the
+    /// user instead of silently starting a download that would fail the same way.
+    func prepareView(_ file: FileSnapshot, done: @escaping (String?, String?) -> Void) {
+        guard let facade else {
+            done(nil, "会话还没有准备好")
+            return
+        }
+        facade.prepareView(remoteFileId: file.remoteFileId, onResult: { path, message in
+            done(path, message)
+        })
+    }
+
+    /// Surfaces a failure from a screen that has no row of its own to mark.
+    func report(_ message: String) {
+        lastError = message
+    }
+
+    /// The name of a remote file, looked up from whatever list already has it.
+    ///
+    /// Downloads carry only a remote id, and a progress row without a name is not readable when more
+    /// than one is running.
+    func fileName(forRemoteId remoteFileId: String) -> String {
+        for rows in filesByChat.values {
+            if let match = rows.first(where: { $0.remoteFileId == remoteFileId }) {
+                return match.fileName
+            }
+        }
+        if let match = savedFiles.first(where: { $0.remoteFileId == remoteFileId }) {
+            return match.fileName
+        }
+        return "文件"
+    }
+
     // ---- encryption settings --------------------------------------------------------------
 
     /// Reads the current switches and key state.

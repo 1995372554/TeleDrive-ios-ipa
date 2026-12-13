@@ -310,6 +310,12 @@ struct FilesView: View {
     @State private var savedOnly = false
     /// The file opened from the list, handed to Quick Look.
     @State private var previewPath: String?
+    /// Files whose viewer was requested before the bytes arrived, keyed by remote id.
+    ///
+    /// A tap that needs a download used to end with a file in the folder and no viewer: the user had
+    /// to find the row again and tap it a second time. Remembering the intent lets the viewer open
+    /// itself the moment the download finishes.
+    @State private var pendingOpen: Set<String> = []
     @State private var showingClearCache = false
     @State private var showingTrash = false
     @State private var showingGallery = false
@@ -464,11 +470,34 @@ struct FilesView: View {
     }
 
     /// Opens a file this device already holds, or starts the download that will let it.
+    ///
+    /// The path comes from the model rather than from the row, because the row carries the path that
+    /// was true when the list was published: an encrypted file saved by an older build still names
+    /// its `.tde` container, and asking the model gives it the chance to decrypt into a readable copy
+    /// first. Three outcomes - open now, download and open, or a reason it cannot be opened.
     private func openFile(_ file: FileSnapshot) {
-        if let path = file.localPath, !path.isEmpty {
-            previewPath = path
-        } else {
-            model.download(file)
+        model.prepareView(file) { path, message in
+            if let path {
+                previewPath = path
+            } else if let message {
+                model.report(message)
+            } else {
+                pendingOpen.insert(file.remoteFileId)
+                model.download(file)
+            }
+        }
+    }
+
+    /// Opens whichever pending file has finished downloading.
+    ///
+    /// Called on every downloads change; a completed row is the only signal that the bytes a pending
+    /// tap was waiting for are finally readable.
+    private func drainPendingOpen() {
+        guard !pendingOpen.isEmpty else { return }
+        for download in model.downloads where pendingOpen.contains(download.remoteFileId) {
+            guard download.isCompleted, !download.localPath.isEmpty else { continue }
+            pendingOpen.remove(download.remoteFileId)
+            previewPath = download.localPath
         }
     }
 
@@ -572,6 +601,24 @@ struct FilesView: View {
         model.uploads.filter { $0.chatId == drive.chatId && !$0.isCompleted }
     }
 
+    /// Downloads worth a row: running now, or stopped with a reason.
+    ///
+    /// Not filtered by drive. A download carries only a remote id, and hiding a running transfer
+    /// because the user walked into another folder would leave it with no visible way to cancel it.
+    private var activeDownloads: [DownloadSnapshot] {
+        model.downloads.filter { $0.isDownloading || $0.isFailed }
+    }
+
+    /// A cheap value that changes exactly when a download moves or finishes.
+    ///
+    /// Used as the trigger for opening a pending file, because the array itself is bridged from
+    /// Kotlin and comparing it is neither obvious nor free.
+    private var downloadsSignature: String {
+        model.downloads
+            .map { "\($0.remoteFileId)/\($0.transferredBytes)/\($0.localPath)/\($0.isCompleted)" }
+            .joined(separator: "|")
+    }
+
     var body: some View {
         ScrollViewReader { proxy in
             List {
@@ -580,6 +627,22 @@ struct FilesView: View {
                         ForEach(uploads, id: \.localId) { upload in
                             UploadRow(upload: upload)
                         }
+                    }
+                }
+                if !activeDownloads.isEmpty {
+                    Section {
+                        ForEach(activeDownloads, id: \.remoteFileId) { download in
+                            DownloadRow(
+                                download: download,
+                                name: model.fileName(forRemoteId: download.remoteFileId),
+                                cancel: { model.cancelDownload(remoteId: download.remoteFileId) }
+                            )
+                        }
+                    } header: {
+                        Text("正在下载")
+                    } footer: {
+                        Text("下载完成后会自动打开；加密文件会先解密再交给播放器。")
+                            .font(.caption2)
                     }
                 }
                 if model.isIndexing(drive.chatId) {
@@ -686,6 +749,11 @@ struct FilesView: View {
                     return
                 }
                 withAnimation { proxy.scrollTo(newest, anchor: .top) }
+            }
+            // Opening a file that had to download first: the row turning COMPLETED is the signal, and
+            // the pending id is what decides which viewer opens.
+            .onChange(of: downloadsSignature) { _ in
+                drainPendingOpen()
             }
         }
         .navigationTitle(drive.title)
@@ -974,9 +1042,60 @@ private struct ContentUnavailableViewCompat: View {
 ///
 /// Separate from `FileRow` on purpose - a row that has not reached the server yet has no message
 /// id, so it cannot live in the file list without breaking every keyed lookup there.
+/// One transfer in progress, or one that stopped and says why.
+///
+/// The same shape as [UploadRow] on purpose: a user watching two transfers should not have to read
+/// two different layouts to answer the same question - how far along, and how do I stop it.
+private struct DownloadRow: View {
+    let download: DownloadSnapshot
+    let name: String
+    let cancel: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 6) {
+                Image(systemName: "arrow.down.circle")
+                    .foregroundStyle(.secondary)
+                Text(name).lineLimit(1)
+                Spacer()
+                if download.isDownloading {
+                    Button("取消", action: cancel)
+                        .font(.caption)
+                        .buttonStyle(.borderless)
+                }
+            }
+            if download.isDownloading {
+                ProgressView(value: download.fraction)
+                Text(byteText)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if download.isFailed {
+                Text("下载失败，可以再点一次重试。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .padding(.vertical, 2)
+    }
+
+    private var byteText: String {
+        let done = ByteCountFormatter.string(
+            fromByteCount: download.transferredBytes,
+            countStyle: .file
+        )
+        guard download.totalBytes > 0 else { return done }
+        let total = ByteCountFormatter.string(
+            fromByteCount: download.totalBytes,
+            countStyle: .file
+        )
+        return "\(done) / \(total)"
+    }
+}
+
 private struct UploadRow: View {
     let upload: UploadSnapshot
     @EnvironmentObject private var model: AppModel
+
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -1232,6 +1351,12 @@ private struct FileDetailView: View {
     /// offering the button early would open a viewer on a path that does not exist yet.
     @State private var showingPreview = false
 
+    /// The path the model handed back after unsealing, when it differs from the stored one.
+    ///
+    /// Kept separately so the preview opens the readable copy even when the row still points at a
+    /// `.tde` container written by an older build.
+    @State private var preparedPath: String?
+
     var body: some View {
         NavigationView {
             ScrollView {
@@ -1287,7 +1412,14 @@ private struct FileDetailView: View {
                         // wants to zoom. A sealed file works here too: the download wrote out the
                         // decrypted bytes, so the preview never sees a container.
                         Button {
-                            showingPreview = true
+                            model.prepareView(file) { path, message in
+                                if let path {
+                                    preparedPath = path
+                                    showingPreview = true
+                                } else if let message {
+                                    model.report(message)
+                                }
+                            }
                         } label: {
                             Label("预览打开", systemImage: "eye")
                                 .frame(maxWidth: .infinity)
@@ -1300,7 +1432,7 @@ private struct FileDetailView: View {
             .navigationTitle("文件详情")
             .navigationBarTitleDisplayMode(.inline)
             .sheet(isPresented: $showingPreview) {
-                if let path = downloadedPath {
+                if let path = preparedPath ?? downloadedPath {
                     QuickLookPreview(url: URL(fileURLWithPath: path))
                         .ignoresSafeArea()
                 }

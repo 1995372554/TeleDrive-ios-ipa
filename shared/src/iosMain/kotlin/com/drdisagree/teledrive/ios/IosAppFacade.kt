@@ -2369,6 +2369,15 @@ class IosAppFacade(
         }
         val job = scope.launch {
             runCatching {
+                // Seed the row with the size the list already knows, so the bar has a real
+                // denominator from the first frame instead of sitting at 0/0.
+                val knownSize = knownFile(remoteFileId)?.sizeBytes ?: 0L
+                updateDownload(remoteFileId) {
+                    it.copy(
+                        totalBytes = if (it.totalBytes > 0L) it.totalBytes else knownSize,
+                        state = DownloadState.DOWNLOADING
+                    )
+                }
                 var fetched: String? = null
                 client.downloadDocument(remoteFileId).collect { event ->
                     when (event) {
@@ -2428,6 +2437,63 @@ class IosAppFacade(
             activeDownloads.remove(remoteFileId)
         }
         activeDownloads[remoteFileId] = job
+    }
+
+    /**
+     * A path the shell can hand to a viewer, decrypting the copy on disk when it is still sealed.
+     *
+     * Needed because a saved copy can be a container: downloads recorded by a build that wrote the
+     * encrypted bytes under their `.tde` name, or a container that a previous release left in the
+     * downloads directory. The viewer cannot do anything with those bytes - Quick Look has no
+     * decoder for them and the video player reads a header that is not there - so the sealing is
+     * undone here, once, and the record is rewritten to point at the readable copy.
+     *
+     * `(null, null)` means "nothing on this device yet": the caller starts a download. An error
+     * means the copy exists but cannot be opened, which is a message for the user, not a download.
+     */
+    fun prepareView(remoteFileId: String, onResult: (String?, String?) -> Unit) {
+        val record = runCatching { downloads.record(remoteFileId) }.getOrNull()
+        val candidate = record?.let { storedPathOf(it) }
+            ?: _downloads.value[remoteFileId]
+                ?.localPath
+                ?.takeIf { it.isNotEmpty() && fileExists(it) }
+        if (candidate == null) {
+            deliver { onResult(null, null) }
+            return
+        }
+        if (!fileCrypto.looksEncrypted(candidate)) {
+            deliver { onResult(candidate, null) }
+            return
+        }
+        scope.launch {
+            val outcome = runCatching {
+                val readable = openIfSealed(remoteFileId, candidate)
+                if (readable != candidate) {
+                    val known = knownFile(remoteFileId)
+                    runCatching {
+                        downloads.record(
+                            DownloadRecord(
+                                remoteFileId = remoteFileId,
+                                fileName = known?.fileName ?: readable.substringAfterLast('/'),
+                                storedName = readable.substringAfterLast('/'),
+                                sizeBytes = known?.sizeBytes ?: fileSize(readable),
+                                completedAtSeconds = record?.completedAtSeconds ?: currentTimeSeconds(),
+                                chatId = known?.chatId ?: record?.chatId ?: 0L,
+                            ),
+                        )
+                    }.onFailure { SafeLog.w(TAG, "could not rewrite the download record", it) }
+                    if (known != null) {
+                        val rows = _files.value[known.chatId].orEmpty()
+                        if (rows.any { it.messageId == known.messageId }) {
+                            publishFiles(known.chatId, rows)
+                        }
+                    }
+                }
+                readable
+            }
+            val message = outcome.exceptionOrNull()?.let { it.message ?: it::class.simpleName }
+            deliver { onResult(outcome.getOrNull(), message) }
+        }
     }
 
     /**
