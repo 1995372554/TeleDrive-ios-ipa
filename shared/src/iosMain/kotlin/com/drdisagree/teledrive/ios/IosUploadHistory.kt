@@ -34,6 +34,9 @@ private data class UploadHistoryFile(
     val records: List<UploadRecord> = emptyList(),
 )
 
+/** Top-level because [UploadHistoryFile] is: a class cannot see its own companion from outside. */
+private const val UPLOAD_HISTORY_VERSION: Int = 1
+
 internal class IosUploadHistory(private val directories: IosStorageDirectories) {
 
     private val json = Json {
@@ -96,7 +99,6 @@ internal class IosUploadHistory(private val directories: IosStorageDirectories) 
 
     private companion object {
         const val TAG: String = "IosUploadHistory"
-        const val UPLOAD_HISTORY_VERSION: Int = 1
 
         /** Enough to find the send that failed; not so many that the file becomes a database. */
         const val MAX_RECORDS: Int = 100

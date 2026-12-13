@@ -32,6 +32,15 @@ private data class DownloadHistoryFile(
 )
 
 /**
+ * Bumped when the record shape changes. A file written by a newer build is ignored rather than
+ * half-decoded, which is the only safe reading of a format this small.
+ *
+ * Top-level rather than a companion constant on purpose: [DownloadHistoryFile] is a top-level class
+ * and cannot see a class member, and the compiler says so.
+ */
+private const val DOWNLOADS_VERSION: Int = 1
+
+/**
  * The files downloaded on this device, in a small JSON file next to the drive cache.
  *
  * Deliberately not part of [IosDriveCache]: that file holds what the channel says, this one holds
@@ -55,14 +64,20 @@ internal class IosDownloadHistory(private val directories: IosStorageDirectories
 
     fun load(): Map<String, DownloadRecord> {
         memo?.let { return it }
-        val loaded = readFile() ?: return HashMap<String, DownloadRecord>().also { memo = it }
-        val alive = loaded.filterValues { fileExists(it.localPath) }
-        val map = LinkedHashMap<String, DownloadRecord>(alive)
+        val loaded = readFile()
+        if (loaded == null) {
+            return HashMap<String, DownloadRecord>().also { memo = it }
+        }
+        // `readFile` hands back a list, so this is a plain filter: the map keyed by remote file id is
+        // built below, once, from the records that survived the file check.
+        val alive = loaded.filter { fileExists(it.localPath) }
+        val map = LinkedHashMap<String, DownloadRecord>(alive.size)
+        alive.forEach { record -> map[record.remoteFileId] = record }
         memo = map
         if (alive.size != loaded.size) {
             // Rewrite once, so the next launch does not have to stat every record again.
             SafeLog.d(TAG, "dropped ${loaded.size - alive.size} download record(s) with no file")
-            store(alive.values.toList())
+            store(alive)
         }
         return map
     }
@@ -114,6 +129,5 @@ internal class IosDownloadHistory(private val directories: IosStorageDirectories
 
     private companion object {
         const val TAG: String = "IosDownloadHistory"
-        const val DOWNLOADS_VERSION: Int = 1
     }
 }
