@@ -1329,12 +1329,16 @@ final class AppModel: ObservableObject {
         })
     }
 
-    /// The file row behind a remote id, when some list still holds it.
+    /// The file row behind a remote id, when some drive list still holds it.
+    ///
+    /// Only the drive lists: a saved (downloaded) entry is a different type, and faking a row from
+    /// one would mean inventing a caption and a message id that the preview then trusts. A transfer
+    /// started from 已保存 simply shows the neutral icon.
     func file(forRemoteId remoteFileId: String) -> FileSnapshot? {
         for rows in filesByChat.values {
             if let match = rows.first(where: { $0.remoteFileId == remoteFileId }) { return match }
         }
-        return savedFiles.first { $0.remoteFileId == remoteFileId }
+        return nil
     }
 
     func setEncryptFiles(_ enabled: Bool, done: @escaping (String?) -> Void) {
