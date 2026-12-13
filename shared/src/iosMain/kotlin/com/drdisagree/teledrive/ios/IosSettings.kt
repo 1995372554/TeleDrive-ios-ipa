@@ -62,6 +62,15 @@ internal class IosSettings(private val directories: IosStorageDirectories) {
          * an older `settings.json` readable.
          */
         val stagingLeftovers: List<String> = emptyList(),
+        /**
+         * The account last seen signed in here.
+         *
+         * Kept so a launch can show who the app belongs to before Telegram answers - and so an
+         * overwrite install, whose fresh container may have to sign in again, still shows the
+         * account it is about to sign into instead of an empty app claiming to be new. It is a
+         * display record only; the session itself lives in TDLib's database.
+         */
+        val account: AccountPayload = AccountPayload(),
     )
 
     private val json = Json {
@@ -98,6 +107,11 @@ internal class IosSettings(private val directories: IosStorageDirectories) {
     fun storageChatId(): Long = read().storageChatId
 
     fun setStorageChatId(chatId: Long) = write(read().copy(storageChatId = chatId))
+
+    /** The account last seen here, or null when nobody has ever signed in on this device. */
+    fun account(): AccountPayload? = read().account.takeIf { it.userId != 0L }
+
+    fun setAccount(account: AccountPayload) = write(read().copy(account = account))
 
     /** Remembers a staging container that must not be deleted until the next launch. */
     fun addStagingLeftover(path: String) {
@@ -168,6 +182,27 @@ internal class IosSettings(private val directories: IosStorageDirectories) {
         /** Upper bound on the cleanup list so a long failure run cannot bloat settings.json. */
         const val MAX_STAGING_LEFTOVERS: Int = 64
     }
+}
+
+/**
+ * The account last signed in on this device, as the settings file remembers it.
+ *
+ * Everything defaults to "unknown" so an older `settings.json` without this key decodes to the
+ * empty value, and so a partial write cannot invent an id. [userId] being zero is the "nobody"
+ * signal; a real Telegram id is always negative for chats and positive for users.
+ */
+@Serializable
+data class AccountPayload(
+    val userId: Long = 0L,
+    val firstName: String = "",
+    val lastName: String = "",
+    val username: String = "",
+    val phoneNumber: String = "",
+) {
+    /** The name to show: the two name fields joined, falling back to the username. */
+    val displayName: String
+        get() = listOf(firstName, lastName).filter { it.isNotBlank() }.joinToString(" ")
+            .ifBlank { username }
 }
 
 /**

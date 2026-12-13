@@ -85,6 +85,25 @@ class TdJsonTelegramClient(
     /** Per-type counts for update kinds this client does not handle; see [onUpdate]. */
     private val unknownUpdateCounts = mutableMapOf<String, Int>()
 
+    /**
+     * Every chat TDLib has announced this session, by id: its title and its type name.
+     *
+     * The drive scan needs a list of the account's chats, and the obvious way to get one -
+     * `getChat` per chat - costs a request each: on an account with a thousand chats that is a
+     * thousand requests, Telegram answers 420 FLOOD_WAIT part way through, and the scan ends with
+     * an empty drive list that is indistinguishable from "my channel was not found". A drive is
+     * named with the marker, so the title TDLib already hands over in `updateNewChat` is enough to
+     * pick the few chats worth asking about.
+     *
+     * A whole map is replaced rather than mutated because the receive loop is the only writer and
+     * everything else reads: copy-on-write plus `@Volatile` keeps a reader from ever seeing a map
+     * that is being modified underneath it.
+     */
+    @Volatile
+    private var chatHeads: Map<Long, ChatHead> = emptyMap()
+
+    private data class ChatHead(val title: String, val typeName: String)
+
     private val startLock = Mutex()
     private var started = false
     private var credentials: TelegramCredentials? = null
@@ -248,6 +267,19 @@ class TdJsonTelegramClient(
             }
 
             "updateFile" -> fileUpdates.tryEmit(update)
+
+            "updateNewChat" -> rememberChat(update.objOrNull("chat"))
+
+            // A drive renamed on another platform has to stay visible here, and the title is the
+            // only evidence the scan looks at before spending a request on the chat.
+            "updateChatTitle" -> {
+                val chatId = update.longOrNull("chat_id")
+                val title = update.stringOrNull("title")
+                if (chatId != null && title != null) {
+                    val known = chatHeads[chatId]
+                    chatHeads = chatHeads + (chatId to ChatHead(title, known?.typeName.orEmpty()))
+                }
+            }
 
             "updateNewMessage", "updateMessageContent", "updateMessageEdited",
             "updateDeleteMessages", "updateDeleteMessagesByDay",
@@ -586,6 +618,17 @@ class TdJsonTelegramClient(
         )
     }
 
+    /** Records one `chat` object from an update, keeping the title and the type name only. */
+    private fun rememberChat(chat: TdJson.Obj?) {
+        // Bound to a local first: an elvis-return on the parameter itself proves nothing to the
+        // compiler, so every later read of `chat` would still be nullable.
+        val source = chat ?: return
+        val id = source.longOrNull("id") ?: return
+        val title = source.stringOrNull("title") ?: return
+        val typeName = source.objOrNull("type")?.typeName().orEmpty()
+        chatHeads = chatHeads + (id to ChatHead(title, typeName))
+    }
+
     // ---------------------------------------------------------------------------------------
     // Chats
     // ---------------------------------------------------------------------------------------
@@ -620,14 +663,37 @@ class TdJsonTelegramClient(
         // the search index for a while after they are created, so the chat lists are needed too.
         for (chatList in listOf("chatListMain", "chatListArchive")) {
             loadEveryChat(chatList)
-            val listed = engine.send(
-                TdRequestBuilder("getChats")
-                    .obj("chat_list", tdObject(chatList))
-                    .int("limit", CHAT_LIST_LIMIT),
-                allowError = true,
-            )
-            listed.arrayOrNull("chat_ids")?.items?.forEach { id ->
-                id.asLong()?.let { candidates.add(it) }
+        }
+        // Loading the lists makes TDLib announce every chat as `updateNewChat`, and that update
+        // already carries the title. Filtering on the title here costs nothing and is what keeps
+        // this from being one `getChat` per chat in the account - the version that did that spent
+        // minutes on a 950-chat account and, on a slower day, answered FLOOD_WAIT until the scan
+        // gave up with an empty list. A drive created by any TeleDrive build is titled with the
+        // marker, so the title alone identifies it.
+        val heads = chatHeads
+        if (heads.isNotEmpty()) {
+            heads.forEach { (chatId, head) ->
+                if (head.typeName == "chatTypeSupergroup" && isDriveTitle(head.title)) {
+                    candidates.add(chatId)
+                }
+            }
+        } else {
+            // Nothing announced yet - a session that has just signed in, where TDLib has only the
+            // first page of chats in memory. Ask TDLib for the list itself rather than paging
+            // through a chat at a time; the timeout is longer than the default because building
+            // the list for a large account took longer than 30 s and every refresh then failed
+            // with "Timed out after 30s waiting for getChats".
+            for (chatList in listOf("chatListMain", "chatListArchive")) {
+                val listed = engine.send(
+                    TdRequestBuilder("getChats")
+                        .obj("chat_list", tdObject(chatList))
+                        .int("limit", CHAT_LIST_LIMIT),
+                    allowError = true,
+                    timeout = CHAT_LIST_TIMEOUT,
+                )
+                listed.arrayOrNull("chat_ids")?.items?.forEach { id ->
+                    id.asLong()?.let { candidates.add(it) }
+                }
             }
         }
 
@@ -2151,6 +2217,16 @@ class TdJsonTelegramClient(
         const val CHAT_LIST_PAGE = 100
         const val MAX_CHAT_LIST_PAGES = 50
         const val CHAT_LIST_SETTLE_MS = 150L
+
+        /**
+         * How long `getChats` may take on a large account.
+         *
+         * The engine's default is 30 s, which a thousand-chat account exceeded while TDLib was
+         * still assembling the list; every refresh then failed, the drive list stayed on whatever
+         * was cached, and the app looked hung at startup.
+         */
+        val CHAT_LIST_TIMEOUT: Duration = 120.seconds
+
         const val DISCOVERY_ATTEMPTS = 8
         const val DISCOVERY_RETRY_MS = 1_500L
         const val MAX_LABEL_LENGTH = 48

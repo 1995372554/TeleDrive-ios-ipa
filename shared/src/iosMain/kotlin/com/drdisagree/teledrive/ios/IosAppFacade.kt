@@ -80,6 +80,21 @@ class IosAppFacade(
          */
         const val COUNT_MAX_AGE_SECONDS: Long = 600L
 
+        /**
+         * How many messages one search of the full-drive scan asks for.
+         *
+         * The same page size the key-backup search uses: large enough that a thousand-file drive
+         * is ten requests rather than a hundred, small enough that one answer stays cheap to decode
+         * on a phone.
+         */
+        const val SCAN_PAGE_SIZE: Int = 100
+
+        /**
+         * Upper bound on the pages one scan may read, so a drive that grows during the walk still
+         * ends: 200 pages is twenty thousand files, well past any drive that fits in a channel.
+         */
+        const val MAX_SCAN_PAGES: Int = 200
+
         /** Lower-case hex digits, used to spell a random file id the way the JVM entities do. */
         const val HEX: String = "0123456789abcdef"
 
@@ -261,6 +276,29 @@ class IosAppFacade(
      * server-side search per upload and still leaves the row missing for however long it takes.
      */
     private val _files = MutableStateFlow<Map<Long, List<FileSnapshot>>>(emptyMap())
+
+    /**
+     * How far the full index scan of each drive has got, keyed by chat id.
+     *
+     * Separate from [_files] because it answers a different question: the list says what is known
+     * so far, this says whether "so far" is still growing. The shell polls it while a scan runs and
+     * shows the count, so a drive of thousands does not sit behind an unexplained spinner.
+     */
+    private val _indexScans = MutableStateFlow<Map<Long, IndexScanSnapshot>>(emptyMap())
+
+    /**
+     * True while a drive scan is talking to Telegram.
+     *
+     * Startup asks for a refresh from more than one place - the drive list's task, the discovery
+     * retry, and the list's own refresh - and each request used to start its own account scan.
+     * Three in parallel against a thousand chats is what produced four "Timed out after 30s
+     * waiting for getChats" lines in the same second and a startup screen that never settled.
+     * A second request now simply joins whatever is already running.
+     *
+     * Plain field rather than an atomic: everything that reads or writes it runs on [scope], which
+     * is the main dispatcher.
+     */
+    private var drivesRefreshRunning = false
 
     /** Latest values, so a late observer does not start from a blank screen. */
     fun currentAuth(): AuthSnapshot = _auth.value
@@ -500,10 +538,32 @@ class IosAppFacade(
         scope.launch {
             val result = runCatching { client.getCurrentUser() }
             val user = result.getOrNull()?.toSnapshot()
+            // Remembered on every successful read, not only at sign-in: a display name or username
+            // can change on the server, and the record is what the shell shows while Telegram has
+            // not answered yet.
+            if (user != null) {
+                settings.setAccount(
+                    AccountPayload(
+                        userId = user.id,
+                        firstName = user.firstName,
+                        lastName = user.lastName,
+                        username = user.username,
+                        phoneNumber = user.phoneNumber,
+                    ),
+                )
+            }
             val message = result.exceptionOrNull()?.message
             deliver { onResult(user, message) }
         }
     }
+
+    /**
+     * The account stored on this device, for the shell to show before any network answer.
+     *
+     * Null on a device nobody has signed in on. Read synchronously from the settings file, so a
+     * launch screen can name the account in the same frame it appears rather than after a request.
+     */
+    fun cachedAccount(): AccountPayload? = settings.account()
 
     // ---- drives ---------------------------------------------------------------------------
 
@@ -526,23 +586,41 @@ class IosAppFacade(
      * chats", so the shell owns that list and hands it back here.
      */
     fun refreshDrives(chatIds: List<Long>, onResult: (String?) -> Unit) {
+        if (drivesRefreshRunning) {
+            deliver { onResult(null) }
+            return
+        }
+        drivesRefreshRunning = true
         scope.launch {
-            // `client` is the concrete client, and an override cannot carry a default value, so
-            // the parameter is spelled out. `null` means "recount everything", which is what this
-            // uncached entry point is for.
-            val result = runCatching { client.listStorageChannels(chatIds, recountChatIds = null) }
-            result.getOrNull()?.let { list -> publishDrives(list.map { it.toSnapshot() }) }
-            val message = result.exceptionOrNull()?.message
-            deliver { onResult(message) }
+            try {
+                // `client` is the concrete client, and an override cannot carry a default value, so
+                // the parameter is spelled out. `null` means "recount everything", which is what
+                // this uncached entry point is for.
+                val result = runCatching { client.listStorageChannels(chatIds, recountChatIds = null) }
+                result.getOrNull()?.let { list -> publishDrives(list.map { it.toSnapshot() }) }
+                val message = result.exceptionOrNull()?.message
+                deliver { onResult(message) }
+            } finally {
+                drivesRefreshRunning = false
+            }
         }
     }
 
     fun refreshDrives(onResult: (String?) -> Unit) {
+        if (drivesRefreshRunning) {
+            deliver { onResult(null) }
+            return
+        }
+        drivesRefreshRunning = true
         scope.launch {
-            val result = runCatching { client.listStorageChannels(emptyList(), recountChatIds = null) }
-            result.getOrNull()?.let { list -> publishDrives(list.map { it.toSnapshot() }) }
-            val message = result.exceptionOrNull()?.message
-            deliver { onResult(message) }
+            try {
+                val result = runCatching { client.listStorageChannels(emptyList(), recountChatIds = null) }
+                result.getOrNull()?.let { list -> publishDrives(list.map { it.toSnapshot() }) }
+                val message = result.exceptionOrNull()?.message
+                deliver { onResult(message) }
+            } finally {
+                drivesRefreshRunning = false
+            }
         }
     }
 
@@ -568,8 +646,17 @@ class IosAppFacade(
     fun refreshDrivesCached(chatIds: List<Long>, forceRecount: Boolean, onResult: (String?) -> Unit) {
         val cached = cachedDrives()
         if (cached.isNotEmpty()) publishDrives(cached)
+        // A scan already running will publish the same list when it finishes, so a second caller
+        // only needs to be told it is under way. Returning success without starting anything is
+        // what keeps startup down to one scan of the account.
+        if (drivesRefreshRunning) {
+            deliver { onResult(null) }
+            return
+        }
+        drivesRefreshRunning = true
 
         scope.launch {
+            try {
             val now = currentTimeSeconds()
             val cachedById = cache.loadDrives().associateBy { it.chatId }
             // Ids worth a real recount: unknown to the cache, or old enough that the number may
@@ -610,6 +697,9 @@ class IosAppFacade(
                 )
             }.onFailure { SafeLog.w(TAG, "could not write the drive cache", it) }
             deliver { onResult(null) }
+            } finally {
+                drivesRefreshRunning = false
+            }
         }
     }
 
@@ -1411,6 +1501,17 @@ class IosAppFacade(
         // Direct membership only: a file in "Photos/2024" counts for "Photos/2024", not for its
         // parent, or a parent's badge would read as the total of everything beneath it.
         val direct = files.map { it.folderPath }.filter { it.isNotEmpty() }.groupingBy { it }.eachCount()
+        // Rolled up from the direct counts, one level at a time: "how many files are under
+        // Photos" cannot be answered by the direct map alone, and answering it from the file list
+        // again for every row would walk the whole drive once per group.
+        val totals = HashMap<String, Int>()
+        direct.forEach { (path, count) ->
+            var cursor = path
+            while (cursor.isNotEmpty()) {
+                totals[cursor] = (totals[cursor] ?: 0) + count
+                cursor = cursor.substringBeforeLast('/', missingDelimiterValue = "")
+            }
+        }
         val implied = LinkedHashSet<String>()
         direct.keys.forEach { path ->
             var prefix = path.substringBeforeLast('/', missingDelimiterValue = "")
@@ -1433,9 +1534,107 @@ class IosAppFacade(
                 displayName = name,
                 depth = path.count { c -> c == '/' },
                 directFileCount = direct[path] ?: 0,
+                totalFileCount = totals[path] ?: 0,
                 pinned = path in pinnedPaths,
             )
         }
+    }
+
+    /**
+     * Reads a drive from top to bottom and keeps the result.
+     *
+     * Opening a drive costs one search and returns one screenful, so the list has only ever shown
+     * what that page held: on a drive of thousands the folder badges count the first hundred, the
+     * groups that only occur further down are missing, and every new upload pushes older files out
+     * of view. This walks the channel until the cursor runs out, publishes progress as it goes,
+     * then writes the drive index so the next launch reads the whole listing in one request
+     * instead of walking again.
+     *
+     * [onResult] fires once, at the end. Progress is polled through [currentIndexScan] rather than
+     * pushed: it changes every page, and every push would cross the Kotlin/Swift boundary to
+     * redraw a number the list can read on its own next tick.
+     */
+    fun indexDrive(chatId: Long, onResult: (String?) -> Unit) {
+        if (_indexScans.value[chatId]?.running == true) {
+            deliver { onResult(null) }
+            return
+        }
+        publishScan(IndexScanSnapshot(chatId = chatId, scanned = 0, done = false, running = true))
+        scope.launch {
+            var scanned = 0
+            val result = runCatching {
+                var from = 0L
+                var pages = 0
+                val documents = mutableListOf<RemoteDocument>()
+                val known = mutableSetOf<Long>()
+                while (true) {
+                    val fetched = client.fetchDocuments(chatId, from, SCAN_PAGE_SIZE)
+                    pages++
+                    // The raw page, index messages included: the accumulator strips them, and
+                    // without it the end of this walk could not refresh the index.
+                    index.note(chatId, fetched.documents)
+                    fetched.documents.forEach { document ->
+                        if (!isInternalDocument(document) && known.add(document.messageId)) {
+                            documents += document
+                        }
+                    }
+                    scanned = documents.size
+                    publishScan(IndexScanSnapshot(chatId, scanned, done = false, running = true))
+                    if (fetched.nextFromMessageId == 0L) break
+                    // A drive that keeps growing while it is walked would never end; the cap is
+                    // high enough for any real drive and still bounds the requests spent on one.
+                    if (pages >= MAX_SCAN_PAGES) break
+                    from = fetched.nextFromMessageId
+                }
+                val rows = documents.map { document -> snapshotOf(document) }
+                    .sortedByDescending { it.messageId }
+                publishFiles(chatId, rows)
+                // Written as one complete page: this is the first time this device has held the
+                // whole listing, and a cache that still said "incomplete" would send the next
+                // launch back to paging one screenful at a time.
+                runCatching {
+                    cache.storePage(
+                        chatId,
+                        IosDriveCache.CachedPage(
+                            chatId = chatId,
+                            newestMessageId = rows.maxOfOrNull { it.messageId } ?: 0L,
+                            oldestMessageId = rows.minOfOrNull { it.messageId } ?: 0L,
+                            complete = true,
+                            cachedAtSeconds = currentTimeSeconds(),
+                            files = documents.map { document ->
+                                document.toCached(
+                                    isSealedCaption(document.caption),
+                                    manifestOf(document.caption)?.folderPath.orEmpty(),
+                                )
+                            },
+                        ),
+                    )
+                }.onFailure { SafeLog.w(TAG, "could not cache the full index", it) }
+                // An upload, so it must not hold the list up: the rows are already published.
+                scope.launch {
+                    runCatching { index.refreshIfComplete(chatId) }
+                        .onFailure { SafeLog.w(TAG, "index refresh failed", it) }
+                }
+            }
+            val failure = result.exceptionOrNull()
+            publishScan(
+                IndexScanSnapshot(
+                    chatId = chatId,
+                    scanned = scanned,
+                    done = failure == null,
+                    running = false,
+                    error = failure?.message ?: failure?.let { it::class.simpleName },
+                ),
+            )
+            deliver { onResult(failure?.message ?: failure?.let { it::class.simpleName }) }
+        }
+    }
+
+    /** How far the scan of [chatId] has got, or null when it has never run. */
+    fun currentIndexScan(chatId: Long): IndexScanSnapshot? = _indexScans.value[chatId]
+
+    private fun publishScan(scan: IndexScanSnapshot) {
+        _indexScans.value = _indexScans.value + (scan.chatId to scan)
     }
 
     /** Creates an empty group so the user can upload into it before it has any files. */
@@ -2407,6 +2606,24 @@ data class FilePageSnapshot(
 )
 
 /**
+ * Progress of one drive's full index scan.
+ *
+ * [scanned] counts files found so far, which is the only number that can be known while walking:
+ * Telegram has no "how many messages" call, so the total is whatever the walk ends up finding and
+ * a percentage would have to invent a denominator.
+ */
+data class IndexScanSnapshot(
+    val chatId: Long,
+    val scanned: Int,
+    /** True once the walk reached the end of the channel. */
+    val done: Boolean,
+    /** True while the walk is running; false afterwards, whether it finished or failed. */
+    val running: Boolean,
+    /** The failure that stopped the walk, or null when it finished. */
+    val error: String? = null
+)
+
+/**
  * One group in a drive, as the file list shows it.
  *
  * [directFileCount] counts only the files whose manifest names this exact path, so a parent shows
@@ -2431,6 +2648,15 @@ data class GroupSnapshot(
      * a branch that looked empty because its files had all been filed one level deeper.
      */
     val directFileCount: Int,
+    /**
+     * Files in this group *and* everything beneath it.
+     *
+     * The number a collapsed row should show: a folder with three subfolders of a hundred files
+     * each reads as 0 directly and 300 in total, and showing only the 0 made the tree look empty -
+     * which is exactly how "the folder counts are wrong" was reported. Kept beside
+     * [directFileCount] rather than replacing it so a row can print both.
+     */
+    val totalFileCount: Int = 0,
     val pinned: Boolean = false
 )
 

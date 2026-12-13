@@ -283,6 +283,67 @@ final class AppModel: ObservableObject {
         groupsByChat[chatId] ?? []
     }
 
+    // MARK: - Full drive index
+
+    /// Files the walking index has found for each drive so far.
+    ///
+    /// Published separately from `filesByChat` because it answers a different question: the list
+    /// says what is on screen, this says how much of the drive has been read. Polled from Kotlin
+    /// rather than pushed, because a scan reports once per page and every push would cross the
+    /// Swift/Kotlin boundary to redraw one number.
+    @Published var indexScanned: [Int64: Int32] = [:]
+
+    /// Drives whose index is being built right now.
+    @Published var indexingChats: Set<Int64> = []
+
+    private var indexTimers: [Int64: Timer] = [:]
+
+    /// Walks a whole drive once, so counts and groups stop describing only the first page.
+    ///
+    /// Safe to call on every appearance: the facade refuses to start a second walk of the same
+    /// drive, and a finished drive is served from the index it wrote, so the repeated calls cost
+    /// nothing after the first.
+    func startIndex(_ chatId: Int64) {
+        guard let facade, !indexingChats.contains(chatId) else { return }
+        indexingChats.insert(chatId)
+        indexScanned[chatId] = 0
+        facade.indexDrive(chatId: chatId) { [weak self] message in
+            guard let self else { return }
+            self.finishIndex(chatId, error: message)
+        }
+        // Polled on the main run loop: the facade publishes progress through a value the shell
+        // reads, and a quarter second is fast enough to look live without competing with the
+        // list's own redraws.
+        indexTimers[chatId]?.invalidate()
+        indexTimers[chatId] = Timer.scheduledTimer(withTimeInterval: 0.25, repeats: true) {
+            [weak self] _ in
+            guard let self, let facade = self.facade else { return }
+            guard let scan = facade.currentIndexScan(chatId: chatId) else { return }
+            self.indexScanned[chatId] = scan.scanned
+            if !scan.running {
+                self.finishIndex(chatId, error: scan.error)
+            }
+        }
+    }
+
+    private func finishIndex(_ chatId: Int64, error: String?) {
+        indexTimers[chatId]?.invalidate()
+        indexTimers[chatId] = nil
+        indexingChats.remove(chatId)
+        if let error, !error.isEmpty {
+            lastError = error
+        }
+    }
+
+    /// How many files the walk has found, or nil when it has never run for this drive.
+    func indexProgress(_ chatId: Int64) -> Int32? {
+        indexScanned[chatId]
+    }
+
+    func isIndexing(_ chatId: Int64) -> Bool {
+        indexingChats.contains(chatId)
+    }
+
     /// Telegram's own preview for a file. Returns nil for anything without one.
     ///
     /// Kotlin hands back base64 text, not bytes: a `KotlinByteArray` cannot be read from Swift

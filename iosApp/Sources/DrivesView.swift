@@ -321,8 +321,11 @@ struct FilesView: View {
                         ForEach(visibleGroups, id: \.path) { group in
                             GroupRow(name: group.displayName,
                                      path: group.path,
-                                     // Kotlin Int arrives as Int32; the row draws Int.
-                                     count: Int(group.directFileCount),
+                                     // The subtree total, not the direct count: a folder holding
+                                     // only subfolders read as 0 and looked empty, which is what
+                                     // "the folder counts are wrong" meant. Kotlin Int arrives as
+                                     // Int32; the row draws Int.
+                                     count: Int(group.totalFileCount),
                                      depth: Int(group.depth),
                                      selected: selectedGroup == group.path,
                                      collapsible: hasChildren(group.path),
@@ -368,6 +371,19 @@ struct FilesView: View {
                             }
                             .buttonStyle(.plain)
                         }
+                    }
+                }
+                if model.isIndexing(drive.chatId) {
+                    Section {
+                        HStack(spacing: 8) {
+                            ProgressView()
+                            Text("正在读取频道，已找到 \(model.indexProgress(drive.chatId) ?? 0) 个文件…")
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
+                        }
+                    } footer: {
+                        Text("分组与数量会随着读取补全，读到频道最后一条为止。")
+                            .font(.caption2)
                     }
                 }
                 Section {
@@ -480,6 +496,11 @@ struct FilesView: View {
             // non-empty (the earlier behaviour) meant a drive reopened from the list never saw new
             // files until the next cold start.
             reload()
+            // Then read the rest of the channel in the background. The first page is one search and
+            // is what the screen shows; the walk that follows is what makes the counts and the group
+            // tree describe the whole drive instead of that one page. The facade skips it when a
+            // walk is already running, so appearing here twice in a row costs nothing.
+            model.startIndex(drive.chatId)
         }
         .overlay {
             if visibleFiles.isEmpty && uploads.isEmpty && !loading {
@@ -783,6 +804,12 @@ private struct FileDetailView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
 
+    /// Whether the system preview sheet is up.
+    ///
+    /// Only reachable once a download has finished: there is nothing to preview before then, and
+    /// offering the button early would open a viewer on a path that does not exist yet.
+    @State private var showingPreview = false
+
     var body: some View {
         NavigationView {
             ScrollView {
@@ -833,12 +860,29 @@ private struct FileDetailView: View {
                                 .frame(maxWidth: .infinity)
                         }
                         .buttonStyle(.bordered)
+                        // The photo above is already the real file; this is for everything the app
+                        // cannot draw itself - video, PDF, a document - and for a photo the user
+                        // wants to zoom. A sealed file works here too: the download wrote out the
+                        // decrypted bytes, so the preview never sees a container.
+                        Button {
+                            showingPreview = true
+                        } label: {
+                            Label("预览打开", systemImage: "eye")
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.bordered)
                     }
                 }
                 .padding()
             }
             .navigationTitle("文件详情")
             .navigationBarTitleDisplayMode(.inline)
+            .sheet(isPresented: $showingPreview) {
+                if let path = downloadedPath {
+                    QuickLookPreview(url: URL(fileURLWithPath: path))
+                        .ignoresSafeArea()
+                }
+            }
             .toolbar {
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("完成") { dismiss() }
