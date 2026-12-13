@@ -670,6 +670,10 @@ class TdJsonTelegramClient(
         // minutes on a 950-chat account and, on a slower day, answered FLOOD_WAIT until the scan
         // gave up with an empty list. A drive created by any TeleDrive build is titled with the
         // marker, so the title alone identifies it.
+        // `updateNewChat` arrives on the update loop while this coroutine is awaiting `loadChats`,
+        // so a handful can still be in flight. One settle delay lets the queue drain; waiting
+        // longer would only postpone the answer for an account that genuinely announced nothing.
+        if (chatHeads.isEmpty()) delay(CHAT_LIST_SETTLE_MS)
         val heads = chatHeads
         if (heads.isNotEmpty()) {
             heads.forEach { (chatId, head) ->
@@ -1079,7 +1083,18 @@ class TdJsonTelegramClient(
         // the session is authorised and the chats have arrived.
         awaitAuthorized()
         val known = if (knownChatId != null && knownChatId != 0L) knownChatId else null
-        if (known != null && isStorageChat(known)) return known
+        if (known != null) {
+            // A chat TDLib has just announced as a TeleDrive-titled channel needs no check: the id
+            // came from this account's own drive list and the announcement already carries the
+            // type and the title. Without this short-circuit an upload whose target TDLib had not
+            // fully loaded fell through to the discovery loop below - three account-wide scans,
+            // each waiting on a `getChats` that timed out after 30 s.
+            val head = chatHeads[known]
+            if (head != null && head.typeName == "chatTypeSupergroup" && isDriveTitle(head.title)) {
+                return known
+            }
+            if (isStorageChat(known)) return known
+        }
         repeat(DISCOVERY_ATTEMPTS) { attempt ->
             findStorageChat()?.let { return it }
             if (attempt < DISCOVERY_ATTEMPTS - 1) delay(DISCOVERY_RETRY_MS)
@@ -1117,6 +1132,10 @@ class TdJsonTelegramClient(
                     .obj("chat_list", tdObject(chatList))
                     .int("limit", CHAT_LIST_LIMIT),
                 allowError = true,
+                // Same reason as the drive list: a large account takes longer to assemble than the
+                // 30 s default, and this call was where every upload's discovery died with
+                // "Timed out after 30s waiting for getChats".
+                timeout = CHAT_LIST_TIMEOUT,
             )
             listed.arrayOrNull("chat_ids")?.items?.forEach { id ->
                 id.asLong()?.let { candidates.add(it) }
