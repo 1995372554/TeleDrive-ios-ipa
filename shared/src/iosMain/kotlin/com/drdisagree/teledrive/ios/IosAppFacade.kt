@@ -1874,7 +1874,7 @@ class IosAppFacade(
         }
     }
 
-    private fun forgetDeleted(chatId: Long, messageIds: List<Long>) {
+    private suspend fun forgetDeleted(chatId: Long, messageIds: List<Long>) {
         val ids = messageIds.toSet()
         val rows = _files.value[chatId].orEmpty()
         rows.filter { it.messageId in ids }.forEach { row ->

@@ -491,8 +491,9 @@ struct FilesView: View {
     private var breadcrumbRow: some View {
         ScrollView(.horizontal, showsIndicators: false) {
             HStack(spacing: 4) {
-                ForEach(Array(listing.crumbs.enumerated()), id: \.offset) { index, crumb in
-                    if index > 0 {
+                ForEach(Array(listing.crumbs.enumerated()), id: \.offset) { pair in
+                    let crumb = pair.element
+                    if pair.offset > 0 {
                         Image(systemName: "chevron.right")
                             .font(.caption2)
                             .foregroundStyle(Color.secondary)

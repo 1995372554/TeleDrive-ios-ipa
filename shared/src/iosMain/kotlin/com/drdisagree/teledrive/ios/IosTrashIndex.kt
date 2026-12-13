@@ -53,7 +53,7 @@ internal class IosTrashIndex(private val directories: IosStorageDirectories) {
 
     fun stampOf(messageId: Long): Long? = load()[messageId]?.trashedAt
 
-    fun move(records: List<TrashRecord>) {
+    suspend fun move(records: List<TrashRecord>) {
         if (records.isEmpty()) return
         mutex.withLock {
             val current = read().toMutableMap()
@@ -63,7 +63,7 @@ internal class IosTrashIndex(private val directories: IosStorageDirectories) {
     }
 
     /** Drops the stamps: the files are live again, and their captions say so on their own. */
-    fun restore(messageIds: List<Long>) {
+    suspend fun restore(messageIds: List<Long>) {
         if (messageIds.isEmpty()) return
         mutex.withLock {
             val current = read().toMutableMap()
@@ -73,7 +73,7 @@ internal class IosTrashIndex(private val directories: IosStorageDirectories) {
     }
 
     /** Same effect as [restore] for this file, named for the caller that deletes for good. */
-    fun forget(messageIds: List<Long>) = restore(messageIds)
+    suspend fun forget(messageIds: List<Long>) = restore(messageIds)
 
     private fun read(): Map<Long, TrashRecord> {
         val bytes = readBytes(path) ?: return emptyMap()
