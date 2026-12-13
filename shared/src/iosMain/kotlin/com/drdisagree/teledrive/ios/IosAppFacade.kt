@@ -7,7 +7,6 @@ import com.drdisagree.teledrive.core.crypto.PortableKeyBackupCodec
 import com.drdisagree.teledrive.core.crypto.PortablePassphraseKdf
 import com.drdisagree.teledrive.core.crypto.RootKeyCredentialCipher
 import com.drdisagree.teledrive.core.crypto.RootKeyTdlibDatabaseKeyProvider
-import com.drdisagree.teledrive.core.files.DatabaseWiper
 import com.drdisagree.teledrive.core.files.IosStorageDirectories
 import com.drdisagree.teledrive.core.telegram.RemoteDocument
 import com.drdisagree.teledrive.core.telegram.MessageChange
