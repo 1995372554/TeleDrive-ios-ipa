@@ -3,6 +3,7 @@ import Shared
 import AVFoundation
 import UniformTypeIdentifiers
 import UIKit
+import PhotosUI
 
 @main
 struct TeleDriveApp: App {
@@ -508,10 +509,31 @@ final class AppModel: ObservableObject {
     /// right one for a file uploaded from another device.
     func thumbnail(for file: FileSnapshot, done: @escaping (Data?) -> Void) {
         // `localPath` is optional on the Kotlin side: null means "never downloaded here".
-        if let path = file.localPath, !path.isEmpty, let data = Self.previewData(path: path) {
-            done(data)
-            return
+        let isVideo = file.mimeType.lowercased().hasPrefix("video/")
+        if let path = file.localPath, !path.isEmpty, FileManager.default.fileExists(atPath: path) {
+            if isVideo {
+                // A video's preview is its own first frame: the copy is on this device, so there is
+                // nothing to ask for and nothing to wait for - and for a sealed file it is the only
+                // depictable thing that exists here at all.
+                Task {
+                    if let data = await Self.videoFrameData(path: path) {
+                        done(data)
+                    } else {
+                        requestThumbnail(for: file, done: done)
+                    }
+                }
+                return
+            }
+            if let data = Self.previewData(path: path) {
+                done(data)
+                return
+            }
         }
+        requestThumbnail(for: file, done: done)
+    }
+
+    /// Asks the facade, which answers from its own stored copy or from Telegram.
+    private func requestThumbnail(for file: FileSnapshot, done: @escaping (Data?) -> Void) {
         facade?.loadThumbnail(chatId: file.chatId, messageId: file.messageId) { encoded, _ in
             guard let encoded, let data = Data(base64Encoded: encoded), !data.isEmpty else {
                 done(nil)
@@ -528,10 +550,21 @@ final class AppModel: ObservableObject {
     /// generate a preview for it - which it will not do for a container.
     func rememberPreview(localId: String, sourcePath: String) {
         guard let upload = uploads.first(where: { $0.localId == localId }),
-              !upload.remoteFileId.isEmpty,
-              let data = Self.previewData(path: sourcePath) else {
+              !upload.remoteFileId.isEmpty else {
             return
         }
+        let isVideo = upload.fileName.lowercased().hasSuffix(".mov")
+            || upload.fileName.lowercased().hasSuffix(".mp4")
+            || upload.fileName.lowercased().hasSuffix(".m4v")
+        if isVideo {
+            Task {
+                guard let data = await Self.videoFrameData(path: sourcePath) else { return }
+                facade?.storeThumbnail(remoteFileId: upload.remoteFileId, data: data.kotlinByteArray())
+                previewRevision &+= 1
+            }
+            return
+        }
+        guard let data = Self.previewData(path: sourcePath) else { return }
         facade?.storeThumbnail(remoteFileId: upload.remoteFileId, data: data.kotlinByteArray())
         previewRevision &+= 1
     }
@@ -553,6 +586,21 @@ final class AppModel: ObservableObject {
             image.draw(in: CGRect(origin: .zero, size: size))
         }
         return small.jpegData(compressionQuality: 0.8)
+    }
+
+    /// The first frame of a video on disk, as a small JPEG.
+    ///
+    /// Taken a tenth of a second in rather than at zero: phone videos usually open on a black or
+    /// fading frame, and a black square reads as a broken file rather than as a video.
+    static func videoFrameData(path: String, maxSide: CGFloat = 400) async -> Data? {
+        let asset = AVURLAsset(url: URL(fileURLWithPath: path))
+        let generator = AVAssetImageGenerator(asset: asset)
+        // Rotation lives in the track, so without this a portrait clip comes out sideways.
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: maxSide, height: maxSide)
+        let moment = CMTime(seconds: 0.1, preferredTimescale: 600)
+        guard let frame = try? await generator.image(at: moment).image else { return nil }
+        return UIImage(cgImage: frame).jpegData(compressionQuality: 0.8)
     }
 
     /// Deletes files from a drive. The caller has already confirmed; this does not ask again.
@@ -1000,6 +1048,64 @@ final class AppModel: ObservableObject {
                 done(message)
             }
         )
+    }
+
+    /// Uploads an item picked from the photo library.
+    ///
+    /// Photos and videos live in the library and are not files on disk, which is why a
+    /// `fileImporter` cannot see them at all - it opens the Files browser and nothing else. The
+    /// picker hands over the bytes instead, and the item's own UTType decides the media kind.
+    ///
+    /// Kept alongside the Files importer rather than instead of it: they answer different
+    /// questions. "Send the video I just shot" starts in the album; "send this PDF I was given"
+    /// starts in Files, and a picker that offers only one of them makes the other impossible.
+    func upload(picked item: PhotosPickerItem, to drive: DriveSnapshot, folderPath: String = "", done: @escaping (String?) -> Void) {
+        Task { @MainActor in
+            do {
+                guard let data = try await item.loadTransferable(type: Data.self) else {
+                    done("无法读取所选的照片或视频。")
+                    return
+                }
+                let type = item.supportedContentTypes.first
+                let isVideo = type?.conforms(to: .movie) ?? false
+                var ext = type?.preferredFilenameExtension ?? (isVideo ? "mov" : "jpg")
+                var mime = type?.preferredMIMEType ?? (isVideo ? "video/quicktime" : "image/jpeg")
+                var payload = data
+
+                // iPhones capture HEIC by default, and Telegram's photo pipeline only takes JPEG:
+                // a HEIC sent as `inputMessagePhoto` is rejected or silently demoted, so the user
+                // sees an upload that never lands. Re-encode any non-JPEG still image to JPEG here,
+                // where UIKit can decode it, and let the bytes drive the name and MIME type.
+                if !isVideo && mime != "image/jpeg" {
+                    if let image = UIImage(data: data),
+                       let jpeg = image.jpegData(compressionQuality: 0.92) {
+                        payload = jpeg
+                        ext = "jpg"
+                        mime = "image/jpeg"
+                    }
+                }
+
+                // A stable, descriptive name: Telegram shows the file name in the drive list, and
+                // a UUID would tell the user nothing.
+                let stamp = Int(Date().timeIntervalSince1970)
+                let name = (isVideo ? "VID" : "IMG") + "_\(stamp)." + ext
+                let url = FileManager.default.temporaryDirectory.appendingPathComponent(name)
+                try payload.write(to: url)
+
+                let size = await Self.measure(url: url, data: payload, isVideo: isVideo)
+                sendUpload(localPath: url.path,
+                           fileName: name,
+                           mimeType: mime,
+                           width: size.width,
+                           height: size.height,
+                           duration: size.duration,
+                           to: drive,
+                           folderPath: folderPath,
+                           done: done)
+            } catch {
+                done(error.localizedDescription)
+            }
+        }
     }
 
     func download(_ file: FileSnapshot) {

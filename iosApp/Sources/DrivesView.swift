@@ -1,6 +1,7 @@
 import SwiftUI
 import Shared
 import UIKit
+import PhotosUI
 
 struct DrivesView: View {
     @EnvironmentObject private var model: AppModel
@@ -459,7 +460,7 @@ struct FilesView: View {
     /// differently depending on how you reached it.
     @ViewBuilder
     private func fileRow(_ file: FileSnapshot) -> some View {
-        FileRow(file: file)
+        FileRow(file: file, siblings: visibleFiles)
             .id(file.messageId)
             .contextMenu {
                 Button { openFile(file) } label: {
@@ -742,6 +743,7 @@ struct FilesView: View {
                             ForEach(visibleFiles, id: \.messageId) { file in
                                 FileTile(
                                     file: file,
+                                    siblings: visibleFiles,
                                     open: { openFile(file) },
                                     download: { model.download(file) }
                                 )
@@ -873,15 +875,21 @@ struct FilesView: View {
                 }
             }
             ToolbarItem(placement: .primaryAction) {
-                // Uploads come only from the Files app. The photo library entry is gone on
-                // purpose: an album item has no filename and no folder, so it always arrived as
-                // "image.jpg" at the root of the drive, which is not what a file browser should do.
+                // Two importers, because they answer different questions: "send the video I just
+                // shot" starts in the album, "send this PDF I was given" starts in Files. Offering
+                // only one of them makes the other impossible.
                 //
                 // The menu itself stays enabled while an upload runs: creating a group uploads
                 // nothing, and the group list's own button lives in a header that is hidden until
                 // the first group exists - so disabling the whole menu would leave a fresh drive
                 // with no way to create one.
                 Menu {
+                    Button {
+                        pickingPhoto = true
+                    } label: {
+                        Label("照片或视频", systemImage: "photo.on.rectangle")
+                    }
+                    .disabled(model.uploadInProgress)
                     Button {
                         showingImporter = true
                     } label: {
@@ -930,6 +938,17 @@ struct FilesView: View {
             let gotAccess = url.startAccessingSecurityScopedResource()
             defer { if gotAccess { url.stopAccessingSecurityScopedResource() } }
             model.upload(url, to: drive, folderPath: folderPath) { _ in }
+        }
+        .photosPicker(
+            isPresented: $pickingPhoto,
+            selection: $pickedItem,
+            matching: .any(of: [.images, .videos]),
+            photoLibrary: .shared()
+        )
+        .onChange(of: pickedItem) { item in
+            guard let item else { return }
+            pickedItem = nil
+            model.upload(picked: item, to: drive, folderPath: folderPath) { _ in }
         }
         .refreshable { reload() }
         .task {
@@ -1346,9 +1365,12 @@ private struct UploadRow: View {
 
 private struct FileRow: View {
     let file: FileSnapshot
+    /// The whole list this row belongs to, so tapping a photo can open the ones beside it.
+    let siblings: [FileSnapshot]
     @EnvironmentObject private var model: AppModel
     @State private var thumbnail: UIImage?
     @State private var showingDetail = false
+    @State private var showingPreview = false
 
     private var progress: DownloadSnapshot? {
         model.downloads.first { $0.remoteFileId == file.remoteFileId }
@@ -1356,7 +1378,14 @@ private struct FileRow: View {
 
     var body: some View {
         Button {
-            showingDetail = true
+            // A tap opens the file, not its spec sheet: a photo should show the photo. Anything
+            // that is not depictable has nowhere to be viewed, so it gets the detail sheet, which
+            // is where its "open" button lives.
+            if file.wantsThumbnail {
+                showingPreview = true
+            } else {
+                showingDetail = true
+            }
         } label: {
             HStack(spacing: 10) {
                 preview
@@ -1386,6 +1415,16 @@ private struct FileRow: View {
         }
         .buttonStyle(.plain)
         .padding(.vertical, 2)
+        .contextMenu {
+            Button {
+                showingDetail = true
+            } label: {
+                Label("详细信息", systemImage: "info.circle")
+            }
+        }
+        .fullScreenCover(isPresented: $showingPreview) {
+            MediaPreviewView(files: siblings, start: file)
+        }
         .sheet(isPresented: $showingDetail) {
             FileDetailView(file: file, thumbnail: thumbnail)
         }
@@ -1466,10 +1505,13 @@ private struct FileRow: View {
 /// squeezed list. This draws the picture big, the name under it, and keeps the same tap targets.
 private struct FileTile: View {
     let file: FileSnapshot
+    /// The list this tile belongs to, so a tap on a photo opens the ones beside it.
+    let siblings: [FileSnapshot]
     let open: () -> Void
     let download: () -> Void
     @EnvironmentObject private var model: AppModel
     @State private var thumbnail: UIImage?
+    @State private var showingPreview = false
 
     private var isSaved: Bool {
         if let path = file.localPath, !path.isEmpty { return true }
@@ -1477,7 +1519,13 @@ private struct FileTile: View {
     }
 
     var body: some View {
-        Button(action: open) {
+        Button {
+            if file.wantsThumbnail {
+                showingPreview = true
+            } else {
+                open()
+            }
+        } label: {
             VStack(alignment: .leading, spacing: 4) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 8)
@@ -1528,10 +1576,13 @@ private struct FileTile: View {
                 }
             }
         }
+        .fullScreenCover(isPresented: $showingPreview) {
+            MediaPreviewView(files: siblings, start: file)
+        }
     }
 }
 
-private struct FileDetailView: View {
+struct FileDetailView: View {
     let file: FileSnapshot
     let thumbnail: UIImage?
     @EnvironmentObject private var model: AppModel
@@ -1690,3 +1741,6 @@ private struct FileDetailView: View {
         return formatter.string(from: date)
     }
 }
+        .fullScreenCover(isPresented: $showingPreview) {
+            MediaPreviewView(files: siblings, start: file)
+        }
