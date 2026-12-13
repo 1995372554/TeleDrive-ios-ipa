@@ -212,6 +212,16 @@ private struct PhoneEntryView: View {
             }
         }
         .navigationTitle("登录")
+        // Filled from the keychain rather than left blank: after a re-install the whole point is
+        // that the user does not retype what this device already knows. The pair is still shown in
+        // a text field rather than hidden, because a wrong api_hash has to be correctable.
+        .task { prefill() }
+    }
+
+    private func prefill() {
+        if apiId.isEmpty { apiId = KeychainStore.load(.apiId) ?? "" }
+        if apiHash.isEmpty { apiHash = KeychainStore.load(.apiHash) ?? "" }
+        if phone.isEmpty { phone = KeychainStore.load(.phone) ?? model.rememberedPhone }
     }
 
     private func submit() {

@@ -46,9 +46,10 @@ struct EncryptionSettingsView: View {
                     channelSection(settings)
                     switches(settings)
                     keyState(settings)
-                    filesSection(settings)
-                    backupSection(settings)
-                    diagSection()
+        filesSection(settings)
+        backupSection(settings)
+        identitySection()
+        diagSection()
                 } else {
                     Section { ProgressView() }
                 }
@@ -332,6 +333,24 @@ struct EncryptionSettingsView: View {
     /// gone wrong, and putting it above the encryption switches would push the things the user
     /// actually came to change below the fold.
     @ViewBuilder
+    /// Where the secrets that keep the account signed in actually live.
+    ///
+    /// Shown because "it asked me to sign in again" has several causes and the answer differs: a
+    /// keychain item lost to a re-sign can be rebuilt from the container mirror, while a container
+    /// lost to a re-install under a different bundle id cannot be rebuilt at all. Reading this off
+    /// the device beats guessing about it.
+    private func identitySection() -> some View {
+        Section {
+            Text(model.identityReport)
+                .font(.system(.caption, design: .monospaced))
+                .textSelection(.enabled)
+        } header: {
+            Text("本机身份")
+        } footer: {
+            Text("root-key 保护加密文件与登录凭据；tdlib-db-key 打开本地会话数据库；api 与手机号用于预填登录表单。每项都写进钥匙串，并在容器内留一份镜像：覆盖安装与升级都不该丢，且不使用 UserDefaults。")
+        }
+    }
+
     private func diagSection() -> some View {
         Section {
             Button {

@@ -137,3 +137,25 @@ internal fun makeDirectory(path: String) {
         null,
     )
 }
+
+/**
+ * Moves [path] to a free `"<path>.unreadable[-n]"` name and reports whether it moved.
+ *
+ * This replaces deleting the session database when TDLib says it was written under a key this
+ * install no longer has. Such a database cannot be opened here, but it is also the only record of an
+ * authorized account: deleting it - which is what the rebuild path used to do - turned a fixable key
+ * mismatch into "sign in again, and everything Telegram knew about this device is gone". A rename is
+ * atomic, keeps the bytes, and costs nothing when they are never needed.
+ */
+@OptIn(ExperimentalForeignApi::class)
+internal fun movePathAside(path: String): Boolean {
+    if (!fileExists(path)) return false
+    var attempt = 1
+    while (true) {
+        val suffix = if (attempt == 1) "unreadable" else "unreadable-$attempt"
+        val target = "$path.$suffix"
+        if (!fileExists(target)) return rename(path, target) == 0
+        attempt += 1
+        if (attempt > 1000) return false
+    }
+}

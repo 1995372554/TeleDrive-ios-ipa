@@ -140,13 +140,28 @@ final class AppModel: ObservableObject {
             // new text back so it can be persisted here. Until that write lands, a relaunch would
             // start another session database - the same mismatch upstream deletes the old one for.
             let stored = KeychainStore.loadRootKey() ?? ""
+            // Read before the facade is built, not after: these are what let an install that lost
+            // its container still open the session database and replay the account.
+            let storedDatabaseKey = KeychainStore.load(.databaseKey) ?? ""
+            let storedApiId = Int32(KeychainStore.load(.apiId) ?? "") ?? 0
+            let storedApiHash = KeychainStore.load(.apiHash) ?? ""
+            let storedPhone = KeychainStore.load(.phone) ?? ""
             let facade = IosAppFacade(
                 rootKeyBase64: stored,
                 directories: directories,
-                clientVersion: Bundle.main.versionString
+                clientVersion: Bundle.main.versionString,
+                tdlibDatabaseKeyBase64: storedDatabaseKey,
+                storedApiId: storedApiId,
+                storedApiHash: storedApiHash,
+                storedPhone: storedPhone
             )
             if let replacement = facade.rootKeyBase64ToPersist {
                 try KeychainStore.storeRootKey(replacement)
+            }
+            // Written on the first launch that has to reconstruct it, so from then on the session
+            // database is readable even if the root key is later replaced.
+            if let databaseKey = facade.tdlibDatabaseKeyBase64ToPersist {
+                try? KeychainStore.store(databaseKey, as: .databaseKey)
             }
 
             let observer = Observer(model: self)
@@ -154,6 +169,7 @@ final class AppModel: ObservableObject {
             facade.start()
             self.observer = observer
             self.facade = facade
+            persistIdentity()
 
             // Drives exist only as ids across launches. Restoring them here is what keeps the
             // list from coming back empty after a restart.
@@ -172,11 +188,20 @@ final class AppModel: ObservableObject {
             done("API id must be a number")
             return
         }
-        facade?.submitCredentials(apiId: id, apiHash: apiHash, onResult: done)
+        facade?.submitCredentials(apiId: id, apiHash: apiHash, onResult: { message in
+            // Only stored once Telegram accepted the pair: a rejected id would otherwise be replayed
+            // on every launch, and the app would fail before the user could correct it.
+            if message == nil { self.persistIdentity() }
+            done(message)
+        })
     }
 
     func submitPhone(_ phone: String, done: @escaping (String?) -> Void) {
-        facade?.submitPhoneNumber(phoneNumber: phone, onResult: done)
+        facade?.submitPhoneNumber(phoneNumber: phone, onResult: { message in
+            // Kept even on failure: a rejected number is exactly when another one gets typed.
+            self.persistIdentity()
+            done(message)
+        })
     }
 
     func submitCode(_ code: String, done: @escaping (String?) -> Void) {
@@ -198,6 +223,31 @@ final class AppModel: ObservableObject {
     func restart() {
         facade?.restartAuthentication(onResult: { _ in })
     }
+
+    /// Writes whatever the facade minted or accepted into the Keychain.
+    ///
+    /// Nothing here goes to `UserDefaults`: that store is not encrypted, is not restored with the
+    /// account, and is not where a secret of any kind belongs. The pair and the number are plain
+    /// text on the Kotlin side for exactly as long as this call takes.
+    private func persistIdentity() {
+        guard let active = facade else { return }
+        if let pair = active.credentialsToPersist {
+            let parts = pair.split(separator: "\n", omittingEmptySubsequences: false)
+            if parts.count >= 2 {
+                try? KeychainStore.store(String(parts[0]), as: .apiId)
+                try? KeychainStore.store(String(parts[1]), as: .apiHash)
+            }
+        }
+        if let phone = active.phoneToPersist {
+            try? KeychainStore.store(phone, as: .phone)
+        }
+    }
+
+    /// The number the sign-in form starts with, empty on a device that never signed in.
+    var rememberedPhone: String { facade?.rememberedPhone ?? "" }
+
+    /// Where each secret currently lives, for the settings screen - see `KeychainStore.describe`.
+    var identityReport: String { KeychainStore.describe() }
 
     func resendCode() {
         facade?.resendCode(onResult: { _ in })

@@ -45,7 +45,24 @@ struct ContainerPaths {
 /// the bridge as an `NSString` and cannot be got wrong.
 enum KeychainStore {
     private static let service = "com.drdisagree.teledrive.ios"
-    private static let account = "root-key.v1"
+
+    /// Every secret the app has to survive a re-install with, one keychain item each.
+    ///
+    /// Separate items rather than one bundle: a bundle is one `SecItemAdd` that either works or does
+    /// not, and the account survives best when the item that carries it is the smallest possible. The
+    /// phone number in particular is not a secret at all - it is here because it is the one field the
+    /// sign-in form cannot guess.
+    enum Account: String, CaseIterable {
+        case rootKey = "root-key.v1"
+        case databaseKey = "tdlib-db-key.v1"
+        case apiId = "telegram-api-id.v1"
+        case apiHash = "telegram-api-hash.v1"
+        case phone = "telegram-phone.v1"
+
+        /// The mirror keeps the account name as the file name so the two copies are trivially
+        /// relatable when someone has to look at them.
+        var mirrorFileName: String { rawValue }
+    }
 
     enum KeychainError: LocalizedError {
         case status(OSStatus)
@@ -70,17 +87,7 @@ enum KeychainStore {
     /// container mirror keeps the same key across those reinstalls, because the container is kept
     /// by the system when an app is reinstalled over itself.
     static func loadRootKey() -> String? {
-        if let data = read(), let text = String(data: data, encoding: .utf8), !text.isEmpty {
-            // Backfill the mirror. An install that predates the mirror has a keychain copy only,
-            // and the next reinstall would rotate the key before this code ever ran twice.
-            if readMirror() != text { try? writeMirror(text) }
-            return text
-        }
-        // Keychain miss: fall back to the container mirror and, when it has a value, put it back
-        // into the keychain so the next launch takes the fast path again.
-        guard let text = readMirror(), !text.isEmpty else { return nil }
-        try? writeKeychain(text)
-        return text
+        load(.rootKey)
     }
 
     /// Persists the key to both places, so a later reinstall can recover it from the container even
@@ -90,30 +97,74 @@ enum KeychainStore {
     /// fail outright on a side-loaded build (no keychain-access-groups entitlement), and aborting
     /// there would be exactly the unrecoverable state this method prevents.
     static func storeRootKey(_ base64: String) throws {
-        try writeMirror(base64)
-        try? writeKeychain(base64)
+        try store(base64, as: .rootKey)
     }
 
-    private static func writeKeychain(_ base64: String) throws {
+    /// Reads one account: keychain first, then the container mirror.
+    ///
+    /// Whichever copy answered is used to repair the other, so a device that has only ever had one
+    /// of the two ends up with both on the next launch rather than losing the account on the launch
+    /// after that.
+    static func load(_ account: Account) -> String? {
+        if let data = read(account), let text = String(data: data, encoding: .utf8), !text.isEmpty {
+            if readMirror(account) != text { try? writeMirror(text, as: account) }
+            return text
+        }
+        guard let text = readMirror(account), !text.isEmpty else { return nil }
+        try? writeKeychain(text, as: account)
+        return text
+    }
+
+    /// Writes one account to both places; only the mirror may fail loudly.
+    static func store(_ value: String, as account: Account) throws {
+        try writeMirror(value, as: account)
+        try? writeKeychain(value, as: account)
+    }
+
+    /// A one-line-per-account report of where each secret was found.
+    ///
+    /// Exists because "it asked me to sign in again" has three different causes - keychain gone,
+    /// mirror gone, or both - and the three need different answers. Shown on the settings screen so
+    /// the state can be read off the device instead of guessed.
+    static func describe() -> String {
+        Account.allCases.map { account in
+            let keychain = read(account) != nil
+            let mirror = readMirror(account) != nil
+            let mark: String
+            if keychain && mirror {
+                mark = "钥匙串+镜像"
+            } else if keychain {
+                mark = "仅钥匙串"
+            } else if mirror {
+                mark = "仅镜像"
+            } else {
+                mark = "缺失"
+            }
+            return "\(account.rawValue): \(mark)"
+        }
+        .joined(separator: "\n")
+    }
+
+    private static func writeKeychain(_ value: String, as account: Account) throws {
         let attributes: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
+            kSecAttrAccount as String: account.rawValue,
             // The session database key must survive a restore only on this device.
             kSecAttrAccessible as String: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
         ]
         SecItemDelete(attributes as CFDictionary)
         var withValue = attributes
-        withValue[kSecValueData as String] = Data(base64.utf8)
+        withValue[kSecValueData as String] = Data(value.utf8)
         let status = SecItemAdd(withValue as CFDictionary, nil)
         guard status == errSecSuccess else { throw KeychainError.status(status) }
     }
 
-    private static func read() -> Data? {
+    private static func read(_ account: Account) -> Data? {
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
-            kSecAttrAccount as String: account,
+            kSecAttrAccount as String: account.rawValue,
             kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
@@ -129,7 +180,7 @@ enum KeychainStore {
     ///
     /// Not in Documents: the Files app can see and delete that directory, and a stray delete would
     /// reproduce the log-in reset this file exists to prevent.
-    private static var mirrorURL: URL? {
+    private static func mirrorURL(_ account: Account) -> URL? {
         let fm = FileManager.default
         guard let support = try? fm.url(
             for: .applicationSupportDirectory,
@@ -138,18 +189,18 @@ enum KeychainStore {
             create: true
         ) else { return nil }
         let directory = support.appendingPathComponent("TeleDrive", isDirectory: true)
-        return directory.appendingPathComponent("root-key.v1", isDirectory: false)
+        return directory.appendingPathComponent(account.mirrorFileName, isDirectory: false)
     }
 
-    private static func readMirror() -> String? {
-        guard let url = mirrorURL,
+    private static func readMirror(_ account: Account) -> String? {
+        guard let url = mirrorURL(account),
               let data = try? Data(contentsOf: url),
               let text = String(data: data, encoding: .utf8) else { return nil }
         return text.trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
-    private static func writeMirror(_ base64: String) throws {
-        guard let url = mirrorURL else { throw KeychainError.mirrorUnavailable }
+    private static func writeMirror(_ value: String, as account: Account) throws {
+        guard let url = mirrorURL(account) else { throw KeychainError.mirrorUnavailable }
         let fm = FileManager.default
         try fm.createDirectory(
             at: url.deletingLastPathComponent(),
@@ -157,7 +208,12 @@ enum KeychainStore {
         )
         // Complete protection encrypts the file whenever the device is locked, which is the same
         // window in which the keychain item is readable, so the two copies have equal exposure.
-        try Data(base64.utf8).write(to: url, options: [.atomic, .completeFileProtection])
+        //
+        // Exception: the phone number is not a secret and is needed on the sign-in screen, which can
+        // be reached while the device is locked after a restore, so it is written with default
+        // protection instead of complete.
+        let protection: Data.WritingOptions = account == .phone ? [.atomic] : [.atomic, .completeFileProtection]
+        try Data(value.utf8).write(to: url, options: protection)
     }
 }
 

@@ -56,12 +56,38 @@ import kotlinx.coroutines.withTimeoutOrNull
  * key, the credentials cipher - is derived from it inside Kotlin, so no second secret exists to
  * keep in sync, and a lost Keychain item loses all derived keys together rather than leaving the
  * session database and the stored credentials disagreeing.
+ *
+ * The TDLib session key is the one secret that is NOT derived any more, because deriving it made a
+ * root-key rotation indistinguishable from a lost account: see [tdlibDatabaseKeyBase64].
  */
 class IosAppFacade(
     /** Base64 of the 32-byte Keychain root key; see [RootKeyMaterial] for why it is text. */
     rootKeyBase64: String,
     private val directories: IosStorageDirectories,
-    clientVersion: String
+    clientVersion: String,
+    /**
+     * Base64 of the key TDLib's session database is encrypted with, kept in the Keychain beside the
+     * root key.
+     *
+     * It used to be derived from [rootKeyBase64], which turned every root-key rotation into a forced
+     * sign-out: TDLib cannot open a database with the wrong key, so a Keychain item that did not
+     * survive a re-signed re-install took the authorized session with it even though the database
+     * file itself was still on disk. Stored separately, the two rotations are independent - the root
+     * key can be replaced without costing the account, and this key is never needed to read a sealed
+     * file.
+     */
+    tdlibDatabaseKeyBase64: String = "",
+    /**
+     * The API id/hash Telegram last accepted, read from the Keychain by the shell.
+     *
+     * Passed in rather than only kept in the sealed file because that file is sealed under the root
+     * key: when the key rotates the file becomes unreadable and the app asked for the pair again,
+     * which is one of the steps of the sign-in flow the user is not supposed to see twice.
+     */
+    storedApiId: Int = 0,
+    storedApiHash: String = "",
+    /** The phone number last used, so a re-install opens the form prefilled instead of empty. */
+    storedPhone: String = ""
 ) {
 
     // Randomness is not injected. It used to be a Swift-supplied `SecureRandomSource`, which
@@ -158,6 +184,33 @@ class IosAppFacade(
         RootKeyMaterial.resolve(rootKeyBase64) { size -> secureRandom.nextBytes(size) }
 
     /**
+     * The key this build would have derived for the session database before it became a stored
+     * secret.
+     *
+     * Kept because an install that predates the separate field really does encrypt its database
+     * with these bytes: deriving them again reproduces the same key, so that session opens exactly
+     * as it did. Only the first launch after the upgrade takes this path - the answer is handed back
+     * through [tdlibDatabaseKeyBase64ToPersist] and read from the Keychain from then on.
+     */
+    private val legacyDatabaseKey: ByteArray =
+        RootKeyTdlibDatabaseKeyProvider(rootKey.bytes).databaseKey()
+
+    private val databaseKeyMaterial: RootKeyMaterial = RootKeyMaterial.resolve(
+        stored = tdlibDatabaseKeyBase64.trim().ifEmpty { legacyDatabaseKey.base64Encode() },
+        randomBytes = { size -> secureRandom.nextBytes(size) },
+    )
+
+    /**
+     * Non-null when the session key was not in the Keychain and had to be reconstructed; the shell
+     * writes it back so the next root-key change cannot cost the account.
+     */
+    val tdlibDatabaseKeyBase64ToPersist: String? =
+        if (tdlibDatabaseKeyBase64.trim().isEmpty()) databaseKeyMaterial.base64 else null
+
+    /** The phone number the form should start with, or "" when this device has never signed in. */
+    val rememberedPhone: String = storedPhone
+
+    /**
      * An uncaught exception inside a coroutine does not just log on Kotlin/Native: it reaches the
      * default handler, which terminates the process. Every failure the shell can recover from is
      * already reported through an `onResult`, so nothing should ever escape to that default.
@@ -176,8 +229,6 @@ class IosAppFacade(
         }
     }
 
-
-    private val databaseKeyProvider = RootKeyTdlibDatabaseKeyProvider(rootKey.bytes)
 
     /**
      * Kept because the shell's settings screen stores the Telegram API credentials through it. The
@@ -232,7 +283,7 @@ class IosAppFacade(
     private val client: TdJsonTelegramClient = TdJsonTelegramClient(
         transport = transport,
         scope = scope,
-        databaseKey = databaseKeyProvider.databaseKey(),
+        databaseKey = databaseKeyMaterial.bytes,
         // The client appends "tdlib-db" and "tdlib-files" itself, so it wants the app root.
         filesDirectory = directories.root.toString(),
         clientVersion = clientVersion,
@@ -240,7 +291,10 @@ class IosAppFacade(
         // path TDLib reports. Answering null here made every preview empty: fetchThumbnail resolved
         // the right file id, downloaded it, then read nothing back and returned null.
         readFile = { path -> readBytes(path) },
-        wipeDatabaseDirectory = { directory -> DatabaseWiper.wipe(directory) },
+        // Kept apart, not deleted: TDLib asks for this when the database was written under a key
+        // this install no longer has, and the file it wants gone is the only copy of an authorized
+        // account. Moving it aside lets the app start a new session without destroying the old one.
+        wipeDatabaseDirectory = { directory -> movePathAside(directory) },
     )
 
     // ---- observable state -----------------------------------------------------------------
@@ -517,6 +571,32 @@ class IosAppFacade(
     /** True when an API id/hash pair survives from an earlier launch. */
     fun hasStoredCredentials(): Boolean = loadStoredCredentials() != null
 
+    /**
+     * `"<apiId>\n<apiHash>"` when the shell should write the pair into the Keychain, else null.
+     *
+     * The sealed file is still written - it is what actually drives the replay - but it is sealed
+     * under the root key, and the Keychain copy is what survives that key being replaced. The shell
+     * reads this after every call and stores it; Kotlin never talks to the Keychain itself, because
+     * the Security framework is not reachable from Kotlin/Native without another cinterop.
+     */
+    val credentialsToPersist: String?
+        get() = pendingApiCredentials
+
+    /** The phone number the shell should write into the Keychain, once one has been submitted. */
+    val phoneToPersist: String?
+        get() = pendingPhoneNumber
+
+    private var pendingApiCredentials: String? = null
+    private var pendingPhoneNumber: String? = null
+
+    /** The pair the shell read back out of the Keychain before this facade was built. */
+    private val keychainCredentials: TelegramCredentials? =
+        if (storedApiId > 0 && storedApiHash.isNotBlank()) {
+            TelegramCredentials(apiId = storedApiId, apiHash = storedApiHash.trim())
+        } else {
+            null
+        }
+
     /** Path of the encrypted credentials file; reported so the shell can show where state lives. */
     private fun credentialsFile(): String = directories.datastore + "/credentials.bin"
 
@@ -529,11 +609,27 @@ class IosAppFacade(
             }.encodeToByteArray()
             val sealed = credentialCipher.encrypt(plaintext)
             writeBytes(credentialsFile(), sealed)
+            pendingApiCredentials = credentials.apiId.toString() + "\n" + credentials.apiHash
             SafeLog.d(TAG, "stored api credentials for the next launch")
         }.onFailure { SafeLog.e(TAG, "could not store api credentials", it) }
     }
 
-    private fun loadStoredCredentials(): TelegramCredentials? = runCatching {
+    /**
+     * The pair to replay: the sealed file first, then the Keychain copy.
+     *
+     * The Keychain fallback is the whole point of keeping a second copy. The sealed file is
+     * encrypted with a key derived from the root key, so replacing that key - which happens when the
+     * Keychain item does not survive a re-signed install - turned an authorized session into a
+     * sign-in screen even though TDLib still had the account. Reading the pair back from the
+     * Keychain rewrites the sealed file under the new key and the replay proceeds as before.
+     */
+    private fun loadStoredCredentials(): TelegramCredentials? =
+        readSealedCredentials() ?: keychainCredentials?.also { healed ->
+            SafeLog.d(TAG, "loadStoredCredentials: re-sealing the Keychain pair")
+            storeCredentials(healed)
+        }
+
+    private fun readSealedCredentials(): TelegramCredentials? = runCatching {
         val sealed = readBytes(credentialsFile()) ?: return null
         val plaintext = credentialCipher.decrypt(sealed).decodeToString()
         val parts = plaintext.split('\n')
@@ -551,6 +647,9 @@ class IosAppFacade(
 
     fun submitPhoneNumber(phoneNumber: String, onResult: (String?) -> Unit) =
         unitCall(onResult) {
+            // Remembered before the call, not after: the number is worth keeping even when TDLib
+            // rejects it, because a rejected number is exactly when the user has to type another one.
+            pendingPhoneNumber = phoneNumber
             // setAuthenticationPhoneNumber is only valid in authorizationStateWaitPhoneNumber.
             // The shell submits credentials and the number back to back, and the round trip that
             // walks TDLib from waitTdlibParameters to waitPhoneNumber has to finish first or TDLib
