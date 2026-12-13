@@ -642,6 +642,17 @@ final class AppModel: ObservableObject {
         })
     }
 
+    /// Copies the engine log into Documents and returns its path for the share sheet.
+    ///
+    /// The file is not offered only from the starting screen any more: the failures worth reading
+    /// happen after sign-in, when that screen is gone.
+    func exportLogs(done: @escaping (String?, String?) -> Void) {
+        facade?.exportLogs(onResult: { path, message in
+            if let message { self.lastError = message }
+            done(path, message)
+        })
+    }
+
     func importKeyBackup(path: String, passphrase: String, done: @escaping (String?) -> Void) {
         facade?.importKeyBackup(path: path, passphrase: passphrase, onResult: { [weak self] message in
             if let message { self?.lastError = message }

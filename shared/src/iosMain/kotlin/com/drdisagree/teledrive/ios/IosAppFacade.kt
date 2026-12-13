@@ -16,6 +16,7 @@ import com.drdisagree.teledrive.core.telegram.TelegramClient
 import com.drdisagree.teledrive.core.telegram.TelegramConnectionState
 import com.drdisagree.teledrive.core.telegram.TelegramCredentials
 import com.drdisagree.teledrive.core.telegram.TelegramDownloadEvent
+import com.drdisagree.teledrive.core.telegram.TelegramException
 import com.drdisagree.teledrive.core.telegram.TelegramMediaKind
 import com.drdisagree.teledrive.core.telegram.TelegramProxy
 import com.drdisagree.teledrive.core.telegram.ProxyLink
@@ -913,6 +914,66 @@ class IosAppFacade(
     }
 
     /**
+     * Writes the log into Documents so the user can share it off the device.
+     *
+     * The log is the only evidence a silent failure leaves. A sealed upload TDLib refuses produces
+     * no message in the channel and, once the row is retried or the app relaunches, no row either -
+     * so without this file there is nothing to read and every explanation is a guess.
+     *
+     * The header repeats the switches and counters that decide which code path an upload takes.
+     * The same log lines mean different things depending on them: "sending as document" is normal
+     * when encryption is on and suspicious when it is off, and an empty channel can be a rejected
+     * send or a send that never started.
+     */
+    fun exportLogs(onResult: (String?, String?) -> Unit) {
+        scope.launch {
+            val result = runCatching {
+                makeDirectory(directories.documents)
+                val stamp = currentTimeSeconds()
+                val target = uniquePath(directories.documents, "teledrive-logs-$stamp.log")
+                val sink = SafeLog.sink as? IosFileLogSink
+                    ?: error("The log sink is not installed.")
+                val copied = sink.exportTo(target, logHeader(stamp))
+                SafeLog.d(TAG, "exported $copied log bytes to $target")
+                target
+            }
+            val path = result.getOrNull()
+            val message = result.exceptionOrNull()?.let { it.message ?: it::class.simpleName }
+            deliver { onResult(path, message) }
+        }
+    }
+
+    /**
+     * The preamble of an exported log.
+     *
+     * Deliberately contains no file paths from the user's library and no credentials: the file is
+     * meant to be handed to someone else, and a log that leaks which photos exist is worse than a
+     * log that is slightly harder to read.
+     */
+    private fun logHeader(stamp: Long): String = buildString {
+        append("# TeleDrive iOS log export\n")
+        append("# taken at: ").append(stamp).append('\n')
+        append("# container: ").append(directories.root).append('\n')
+        val snapshot = runCatching { settingsSnapshot() }.getOrNull()
+        if (snapshot == null) {
+            append("# settings: unavailable\n")
+        } else {
+            // The encryption gate is encryptFiles && keyBackupCreated; printing both is what lets a
+            // reader tell "the switch was off" apart from "the switch was on but nothing was sealed".
+            append("# encryptFiles: ").append(snapshot.encryptFiles).append('\n')
+            append("# keyBackupCreated: ").append(snapshot.keyBackupCreated).append('\n')
+            append("# hasContentKey: ").append(snapshot.hasContentKey).append('\n')
+            append("# backupChatId: ").append(snapshot.backupChatId).append('\n')
+            append("# rootKeyWasRecreated: ").append(snapshot.rootKeyWasRecreated).append('\n')
+        }
+        append("# drives: ").append(_drives.value.size).append('\n')
+        append("# cachedFiles: ").append(_files.value.values.sumOf { it.size }).append('\n')
+        append("# uploads in flight: ").append(_uploads.value.size).append('\n')
+        append("# downloads in flight: ").append(_downloads.value.size).append('\n')
+        append("---- log ----\n")
+    }
+
+    /**
      * Loads a backup file the user picked and restores it as the content key.
      *
      * The file is validated by its own magic and iteration count before the passphrase is used, so a
@@ -1607,6 +1668,12 @@ class IosAppFacade(
                 )
             }.exceptionOrNull()
             if (failure != null) {
+                // Full stack, not just the message: the interesting frames are which of the three
+                // stages threw - sealing, constructing the input document, or the send itself.
+                // The TDLib error code is repeated in the text because TelegramException keeps it out
+                // of the message, and 400 (rejected) and 500 (retryable) lead to opposite decisions.
+                val code = (failure as? TelegramException)?.code
+                SafeLog.e(TAG, "upload $localId failed: $fileName (code=$code)", failure)
                 updateUpload(localId) {
                     it.copy(
                         state = UploadState.FAILED,
@@ -1658,6 +1725,14 @@ class IosAppFacade(
         // passphrase backup. See IosSettings for why the backup cannot be optional.
         val encrypt = settings.shouldEncryptUploads()
         val effectiveMime = mimeType.ifEmpty { mimeTypeOf(fileName) }
+        // Logged before anything can fail. A sealed upload that dies inside TDLib leaves no other
+        // trace, and these five values are what decide which branch below runs and whether the
+        // caption later fits.
+        SafeLog.d(
+            TAG,
+            "sendOne start: encrypt=$encrypt plainBytes=$plainSize mime=$effectiveMime " +
+                "chat=$chatId folder=${folderPath.ifEmpty { "<root>" }}",
+        )
         val nowMillis = currentTimeSeconds() * 1000L
         val manifest = RemoteFileManifest(
             fileId = newFileId(),
@@ -1681,6 +1756,19 @@ class IosAppFacade(
             durationMs = durationSeconds.takeIf { it > 0 }?.toLong()?.times(1000L),
         )
         val caption = manifestCodec.encode(manifest, encrypt)
+        // Telegram caps a media caption at 1024 characters. A sealed manifest is the JSON manifest
+        // after AES-GCM, base64 and the "tde1:" prefix - roughly a third larger than the plain one -
+        // so a long name plus a deep folder path is the case where this stops fitting. Reported here
+        // because TDLib answers a too-long caption with a generic 400 that names no field.
+        if (caption.length > 1024) {
+            SafeLog.w(
+                TAG,
+                "caption is ${caption.length} chars, over Telegram's 1024 limit; " +
+                    "this send is expected to be rejected",
+            )
+        } else {
+            SafeLog.d(TAG, "caption ${caption.length} chars (encrypted=$encrypt)")
+        }
 
         var staging: String? = null
         try {
@@ -1699,6 +1787,9 @@ class IosAppFacade(
                     targetPath = sealed,
                     randomBytes = { size -> secureRandom.nextBytes(size) },
                 )
+                val sealedBytes = runCatching { fileSizeOf(sealed) }.getOrDefault(-1L)
+                SafeLog.d(TAG, "sealed ${manifest.fileId}: $plainSize -> $sealedBytes bytes")
+                require(sealedBytes > 0L) { "sealing produced no bytes at $sealed" }
                 // Named by the file id, not the original name: the name already travels in the
                 // caption, and putting the user's filename on a Telegram document would leak it
                 // into the chat's file list.
@@ -1749,6 +1840,14 @@ class IosAppFacade(
                         )
                     }
                     is TelegramUploadEvent.Completed -> {
+                        // The message id is the proof the send landed; a channel that later looks
+                        // empty can then be compared against this line rather than re-guessed.
+                        SafeLog.d(
+                            TAG,
+                            "sent ${manifest.fileId}: messageId=${event.document.messageId} " +
+                                "remoteId=${event.document.remoteFileId} " +
+                                "name=${event.document.fileName}",
+                        )
                         insertUploaded(chatId, event.document)
                         // The row is retired here rather than kept as a "completed" entry: the
                         // file is now a real row in the list, so a second row for the same

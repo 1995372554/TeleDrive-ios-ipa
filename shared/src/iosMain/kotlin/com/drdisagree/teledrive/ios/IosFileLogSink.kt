@@ -101,6 +101,61 @@ class IosFileLogSink(private val path: String) : LogSink {
         }
     }
 
+    /**
+     * Copies the whole log into [targetPath] behind [header], returning the bytes copied.
+     *
+     * Streamed in blocks rather than read through `ByteFile.readBytes`, which caps a read at 1 MiB:
+     * the log worth exporting after a long session is precisely the one that grew past that cap, and
+     * silently handing the user the first megabyte of it would drop the failure they are chasing.
+     *
+     * A missing source is not an error. It means nothing has been logged yet - a fresh launch - and
+     * an empty export is a truthful answer; the header still tells the reader which build and which
+     * switches produced no output. The byte count comes back so the caller can say "0 bytes" rather
+     * than imply a full file was produced.
+     */
+    fun exportTo(targetPath: String, header: String): Long {
+        val target = fopen(targetPath, "w") ?: error("could not create $targetPath")
+        var copied = 0L
+        try {
+            // Byte count, not character count, for the same reason as in append(): the file is
+            // UTF-8 and a multi-byte character would otherwise be cut mid-sequence.
+            val headerBytes = header.encodeToByteArray()
+            if (headerBytes.isNotEmpty()) {
+                headerBytes.usePinned { pinned ->
+                    fwrite(pinned.addressOf(0), 1uL, headerBytes.size.toULong(), target)
+                }
+            }
+            val source = fopen(path, "r")
+            if (source == null) {
+                val note = "(no log file was created yet)\n".encodeToByteArray()
+                note.usePinned { pinned ->
+                    fwrite(pinned.addressOf(0), 1uL, note.size.toULong(), target)
+                }
+                return 0L
+            }
+            try {
+                val buffer = ByteArray(64 * 1024)
+                while (true) {
+                    val read = memScoped {
+                        buffer.usePinned { pinned ->
+                            fread(pinned.addressOf(0), 1uL, buffer.size.toULong(), source).toInt()
+                        }
+                    }
+                    if (read <= 0) break
+                    buffer.usePinned { pinned ->
+                        fwrite(pinned.addressOf(0), 1uL, read.toULong(), target)
+                    }
+                    copied += read
+                }
+            } finally {
+                fclose(source)
+            }
+        } finally {
+            fclose(target)
+        }
+        return copied
+    }
+
     private fun timestamp(): String = memScoped {
         val seconds = alloc<time_tVar>()
         time(seconds.ptr)

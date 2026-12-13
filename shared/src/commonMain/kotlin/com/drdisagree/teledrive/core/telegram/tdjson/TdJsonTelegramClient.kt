@@ -1855,7 +1855,18 @@ class TdJsonTelegramClient(
                 ?: response.objOrNull("message")
                 ?: throw TelegramException(-1, "sendMessage returned no message")
             val document = toRemoteDocument(chatId, message)
-                ?: throw TelegramException(-1, "sendMessage returned no document")
+                ?: run {
+                    // A message that arrives but cannot be read back is the confusing case: the
+                    // channel already shows the file, yet the app has nothing to insert. Naming the
+                    // content type is what separates "sent as something else" from "sent empty".
+                    SafeLog.w(
+                        TAG,
+                        "sendMessage answered message=${message.typeName()} " +
+                            "content=${message.objOrNull("content")?.typeName() ?: "<none>"} " +
+                            "captionLen=${caption.length} kind=$kind; unable to read it back",
+                    )
+                    throw TelegramException(-1, "sendMessage returned no document")
+                }
             trySend(TelegramUploadEvent.Completed(document))
         } finally {
             watcher.cancel()
@@ -2167,5 +2178,4 @@ internal fun String.base64Decode(): ByteArray {
     }
     return out
 }
-
 

@@ -48,6 +48,7 @@ struct EncryptionSettingsView: View {
                     keyState(settings)
                     filesSection(settings)
                     backupSection(settings)
+                    diagSection()
                 } else {
                     Section { ProgressView() }
                 }
@@ -322,6 +323,33 @@ struct EncryptionSettingsView: View {
             .disabled(busy)
         } footer: {
             Text("备份是一个用口令加密的小文件。它只能恢复密钥，不能恢复文件本身——文件在 Telegram 上始终是加密的容器。导出的文件与频道里的完全相同，都可以用同一个口令打开。")
+        }
+    }
+
+    /// Log export, last on the screen on purpose.
+    ///
+    /// It is a diagnostic tool rather than a setting: nobody opens it until something has already
+    /// gone wrong, and putting it above the encryption switches would push the things the user
+    /// actually came to change below the fold.
+    @ViewBuilder
+    private func diagSection() -> some View {
+        Section {
+            Button {
+                busy = true
+                model.exportLogs { path, error in
+                    busy = false
+                    message = error
+                    if let path {
+                        exportedURL = URL(fileURLWithPath: path)
+                        showingShare = true
+                    }
+                }
+            } label: {
+                Label("导出日志", systemImage: "doc.text.magnifyingglass")
+            }
+            .disabled(busy)
+        } footer: {
+            Text("日志记录了上传每一步的结果和频道返回的错误。上传没反应时先导出它——文件同时会出现在「文件」App 的 TeleDrive 目录里，可以直接分享出来。")
         }
     }
 
