@@ -17,6 +17,7 @@ import com.drdisagree.teledrive.core.telegram.TelegramLimits
 import com.drdisagree.teledrive.core.telegram.TelegramMediaKind
 import com.drdisagree.teledrive.core.telegram.TelegramProxy
 import com.drdisagree.teledrive.core.telegram.TelegramProxyType
+import com.drdisagree.teledrive.core.telegram.ProxyTestOutcome
 import com.drdisagree.teledrive.core.telegram.TelegramUploadEvent
 import com.drdisagree.teledrive.core.telegram.TelegramUser
 import com.drdisagree.teledrive.domain.model.Country
@@ -38,6 +39,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.concurrent.Volatile
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 
 /**
  * [TelegramClient] backed by TDLib's JSON interface.

@@ -1,0 +1,15 @@
+﻿2026-12-14T02:29:09.7237860Z ##[group]Run LOG="$RUNNER_TEMP/build.log"
+2026-12-14T02:29:09.7238360Z [36;1mLOG="$RUNNER_TEMP/build.log"[0m
+2026-12-14T02:29:09.7238640Z [36;1m[ -f "$LOG" ] || exit 0[0m
+2026-12-14T02:29:09.7238850Z [36;1mTAG="log-${GITHUB_RUN_NUMBER}"[0m
+2026-12-14T02:29:09.7241910Z [36;1mcp "$LOG" build.log[0m
+2026-12-14T02:29:09.7242590Z [36;1mgh release create "$TAG" build.log \[0m
+2026-12-14T02:29:09.7243010Z [36;1m  --title "build log ${GITHUB_RUN_NUMBER}" \[0m
+2026-12-14T02:29:09.7243400Z [36;1m  --notes "Compiler output of the failed build from ${GITHUB_SHA}." \[0m
+2026-12-14T02:29:09.7243840Z [36;1m  --repo "$GITHUB_REPOSITORY"[0m
+2026-12-14T02:29:09.7655340Z shell: /bin/bash -e {0}
+2026-12-14T02:29:09.7655920Z env:
+2026-12-14T02:29:09.7656830Z   JAVA_HOME: /Users/runner/hostedtoolcache/Java_Temurin-Hotspot_jdk/17.0.21-100000002/arm64/Contents/Home
+2026-12-14T02:29:09.7658430Z   JAVA_HOME_17_ARM64: /Users/runner/hostedtoolcache/Java_Temurin-Hotspot_jdk/17.0.21-100000002/arm64/Contents/Home
+2026-12-14T02:29:09.7666400Z   GH_TOKEN: ***
+2026-12-14T02:29:09.7666940Z ##[endgroup]
