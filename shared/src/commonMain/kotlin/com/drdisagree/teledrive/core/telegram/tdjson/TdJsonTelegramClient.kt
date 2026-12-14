@@ -381,6 +381,15 @@ class TdJsonTelegramClient(
         if (state == null) return
         val next = when (val type = state.typeName()) {
             "authorizationStateWaitTdlibParameters" -> {
+                // A second answer of this kind cannot mean new work: this client instance sent the
+                // parameters already, and a fresh instance resets the flag in restartAuthentication
+                // / rebuildDatabase. It is a state that was replayed from before the parameters
+                // went out, and letting it through drags a signed-in client back to "starting" -
+                // the order seen on the device was Ready, then this, then a stalled screen.
+                if (parametersSent) {
+                    SafeLog.d(TAG, "ignoring a replayed wait-for-parameters state")
+                    return
+                }
                 sendTdlibParameters()
                 // The parameters call is answered, but the state that follows it arrives as an
                 // update on a channel that is not guaranteed to land - a replay or a drop leaves
