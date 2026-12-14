@@ -23,6 +23,7 @@ import com.drdisagree.teledrive.core.telegram.TelegramUser
 import com.drdisagree.teledrive.domain.model.Country
 import com.drdisagree.teledrive.domain.model.LinkMetadata
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
@@ -38,6 +39,7 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.concurrent.Volatile
 import kotlin.time.Duration
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 
@@ -171,6 +173,10 @@ class TdJsonTelegramClient(
                 SafeLog.w(TAG, "version probe failed; continuing", it)
             }.getOrNull()
             SafeLog.d(TAG, "TDLib ${version?.stringOrNull("value") ?: "?"} starting")
+            // Same reason as the wait-for-parameters branch: a launch that still holds a valid
+            // session only has to learn the state TDLib already settled on, and the update
+            // carrying it may have gone out before this listener was attached.
+            startAuthResync()
         }
     }
 
@@ -237,6 +243,49 @@ class TdJsonTelegramClient(
     }
 
     private var parametersSent = false
+
+    /** The in-flight state probe; one at a time, see [startAuthResync]. */
+    private var authResyncJob: Job? = null
+
+    /**
+     * Asks TDLib for its authorization state a few times after the handshake has been (re)driven.
+     *
+     * The state normally arrives as an update, and an update is only as reliable as the moment it
+     * lands: a value replayed from before the listener attached, or one dropped while the engine
+     * was rebuilding, leaves this client at Initializing while TDLib is already signed in and
+     * serving requests. That is a screen stuck on "starting" over a fully working account - the
+     * drive scan keeps succeeding underneath it, which is how it looked on the device.
+     */
+    private fun startAuthResync() {
+        if (authResyncJob?.isActive == true) return
+        authResyncJob = scope.launch {
+            repeat(AUTH_RESYNC_ATTEMPTS) { attempt ->
+                delay(if (attempt == 0) AUTH_RESYNC_FIRST_DELAY else AUTH_RESYNC_DELAY)
+                if (authSettled()) return@launch
+                val state = runCatching {
+                    engine.send(
+                        TdRequestBuilder("getAuthorizationState"),
+                        timeout = AUTH_RESYNC_TIMEOUT,
+                        allowError = true,
+                    )
+                }.onFailure {
+                    SafeLog.w(TAG, "authorization state probe failed", it)
+                }.getOrNull() ?: return@repeat
+                // The request answers with the state object itself. A wait-for-parameters answer
+                // means the handshake is exactly where this probe started, so re-applying it would
+                // only repeat the log line without moving anything.
+                if (state.typeName() != "authorizationStateWaitTdlibParameters") {
+                    applyAuthorizationState(state)
+                }
+            }
+        }
+    }
+
+    /** False only while the handshake has not produced anything to act on yet. */
+    private fun authSettled(): Boolean = when (_authState.value) {
+        TelegramAuthState.Uninitialized, TelegramAuthState.Initializing -> false
+        else -> true
+    }
 
     /** Set once the broken-database rebuild has run; a second failure must not loop. */
     private var databaseRebuilt = false
@@ -333,6 +382,10 @@ class TdJsonTelegramClient(
         val next = when (val type = state.typeName()) {
             "authorizationStateWaitTdlibParameters" -> {
                 sendTdlibParameters()
+                // The parameters call is answered, but the state that follows it arrives as an
+                // update on a channel that is not guaranteed to land - a replay or a drop leaves
+                // the UI on "starting" over an account that is already signed in. Ask directly.
+                startAuthResync()
                 TelegramAuthState.Initializing
             }
 
@@ -374,7 +427,13 @@ class TdJsonTelegramClient(
             "authorizationStateLoggingOut" -> TelegramAuthState.LoggingOut
             "authorizationStateClosing" -> TelegramAuthState.LoggingOut
             "authorizationStateClosed" -> TelegramAuthState.Closed
-            else -> TelegramAuthState.Initializing
+            // Named in the log because a state this build does not know would otherwise present as
+            // the same endless "Initializing" as a genuinely stalled handshake, and the two need
+            // different answers.
+            else -> {
+                SafeLog.w(TAG, "unhandled authorization state: " + state.typeName())
+                TelegramAuthState.Initializing
+            }
         }
         _authState.value = next
         SafeLog.d(TAG, "auth $next")
@@ -2407,6 +2466,17 @@ class TdJsonTelegramClient(
 
         /** How long a drive request waits for the sign-in to finish. */
         val AUTH_WAIT: Duration = 30.seconds
+
+        /** How many times the sign-in handshake re-reads the state before it believes it. */
+        const val AUTH_RESYNC_ATTEMPTS = 8
+
+        /** First probe runs almost at once; TDLib answers the parameters call immediately. */
+        val AUTH_RESYNC_FIRST_DELAY: Duration = 500.milliseconds
+
+        /** Later probes back off to this interval, which covers a slow first sync after launch. */
+        val AUTH_RESYNC_DELAY: Duration = 2.seconds
+
+        val AUTH_RESYNC_TIMEOUT: Duration = 5.seconds
         val UPLOAD_TIMEOUT: Duration = 1800.seconds
 
         /**
