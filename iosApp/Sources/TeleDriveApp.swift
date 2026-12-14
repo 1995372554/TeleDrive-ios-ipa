@@ -93,6 +93,12 @@ final class AppModel: ObservableObject {
     /// the stored route and the shell only renders it.
     @Published var proxy: ProxySnapshot?
 
+    /// The saved proxy routes, in the order the facade keeps them.
+    ///
+    /// Separate from [proxy] rather than replacing it: the single route still answers "is anything
+    /// dialled at all" for older screens, while this list is what the proxy screen renders.
+    @Published var proxies: [ProxyProfileSnapshot] = []
+
     private var facade: IosAppFacade?
     /// Held so the observer outlives the call that registered it and cannot be deallocated
     /// while Kotlin still holds a reference to it.
@@ -1473,6 +1479,77 @@ final class AppModel: ObservableObject {
     /// Parses a proxy link without saving it, so the form can show what it found first.
     func parseProxyLink(_ link: String) -> ProxyPayload? {
         facade?.parseProxyLink(link: link)
+    }
+
+    /// Every saved route, with this session's test result attached.
+    ///
+    /// Reloaded after each mutation rather than patched in place: the facade owns both the list and
+    /// the "which one is dialled" bit, and two sources of truth for that is how a row ends up
+    /// looking active while something else is being used.
+    func reloadProxyProfiles() {
+        proxies = facade?.proxyProfiles() ?? []
+    }
+
+    func saveProxyProfile(id: String?,
+                          label: String,
+                          type: String,
+                          host: String,
+                          port: Int32,
+                          username: String,
+                          password: String?,
+                          secret: String?,
+                          done: @escaping (String?) -> Void) {
+        guard let facade else {
+            done("应用还在启动，请稍后再试。")
+            return
+        }
+        facade.saveProxyProfile(id: id,
+                                label: label,
+                                type: type,
+                                host: host,
+                                port: port,
+                                username: username,
+                                password: password,
+                                secret: secret,
+                                onResult: { [weak self] message in
+            self?.reloadProxyProfiles()
+            done(message)
+        })
+    }
+
+    /// Switches to [id], or to a direct connection when it is nil.
+    func activateProxyProfile(_ id: String?, done: @escaping (String?) -> Void) {
+        guard let facade else {
+            done("应用还在启动，请稍后再试。")
+            return
+        }
+        facade.activateProxyProfile(id: id, onResult: { [weak self] message in
+            self?.reloadProxyProfiles()
+            done(message)
+        })
+    }
+
+    func deleteProxyProfile(_ id: String, done: @escaping (String?) -> Void) {
+        guard let facade else {
+            done("应用还在启动，请稍后再试。")
+            return
+        }
+        facade.deleteProxyProfile(id: id, onResult: { [weak self] message in
+            self?.reloadProxyProfiles()
+            done(message)
+        })
+    }
+
+    /// Measures [id] without switching to it, then reloads so the row shows the number.
+    func testProxyProfile(_ id: String, done: @escaping (String?) -> Void) {
+        guard let facade else {
+            done("应用还在启动，请稍后再试。")
+            return
+        }
+        facade.testProxyProfile(id: id, onResult: { [weak self] message in
+            self?.reloadProxyProfiles()
+            done(message)
+        })
     }
 
     /// Reached from the facade exactly on the main thread.

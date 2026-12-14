@@ -20,6 +20,7 @@ import com.drdisagree.teledrive.core.telegram.TelegramException
 import com.drdisagree.teledrive.core.telegram.TelegramMediaKind
 import com.drdisagree.teledrive.core.telegram.TelegramProxy
 import com.drdisagree.teledrive.core.telegram.ProxyLink
+import com.drdisagree.teledrive.core.telegram.ProxyTestOutcome
 import com.drdisagree.teledrive.core.telegram.TelegramUploadEvent
 import com.drdisagree.teledrive.core.telegram.TelegramUser
 import com.drdisagree.teledrive.core.telegram.tdjson.CInteropTdJsonTransport
@@ -1498,6 +1499,9 @@ class IosAppFacade(
 
     /** The route to dial: null unless it is both configured and switched on. */
     private fun savedProxyForDial(): TelegramProxy? {
+        // The profile list wins. The single route below is only reached on an install that has not
+        // migrated yet, and reading it through `activeProxy()` is what performs that migration.
+        settings.activeProxy()?.toProxy()?.let { return it }
         val stored = settings.proxy() ?: return null
         if (!stored.enabled) return null
         return stored.toProxy()
@@ -1514,6 +1518,174 @@ class IosAppFacade(
         val target = savedProxyForDial() ?: return
         runCatching { client.applyProxy(target) }
             .onFailure { SafeLog.w(TAG, "could not apply the saved proxy", it) }
+    }
+
+    // ---- proxy profiles ----------------------------------------------------------------------
+
+    /**
+     * The last test result per profile id.
+     *
+     * Held for this session only. A latency written to disk would be a claim about a network that
+     * has since changed, and a stale "已通过" badge on a route that no longer works is worse than no
+     * badge at all. Replaced wholesale rather than mutated so a read on another thread sees either
+     * the old map or the new one, never a half-written one.
+     */
+    @kotlin.concurrent.Volatile
+    private var proxyTests: Map<String, ProxyTestOutcome> = emptyMap()
+
+    private var proxyIdCounter: Int = 0
+
+    /** Every saved route, with this session's test result attached. */
+    fun proxyProfiles(): List<ProxyProfileSnapshot> {
+        // Read the list first: on an install that predates it, that call is what performs the
+        // migration and decides which route ends up active.
+        val profiles = settings.proxyProfiles()
+        val activeId = settings.activeProxyId()
+        val tests = proxyTests
+        return profiles.map { profile ->
+            val outcome = tests[profile.id]
+            ProxyProfileSnapshot(
+                id = profile.id,
+                label = profile.displayLabel,
+                type = profile.type,
+                host = profile.host,
+                port = profile.port,
+                username = profile.username,
+                hasPassword = profile.password.isNotBlank(),
+                hasSecret = profile.secret.isNotBlank(),
+                active = profile.id == activeId,
+                latencyMillis = outcome?.latencyMillis ?: 0L,
+                error = outcome?.error,
+                tested = outcome != null,
+            )
+        }
+    }
+
+    /**
+     * Creates or updates one route.
+     *
+     * [id] null means "add"; anything else edits that row in place, which is what keeps the name,
+     * the id and any test result tied together across an edit. [password] and [secret] follow the
+     * three-state rule the single-route form used - null keeps, "" clears, a value replaces - so
+     * editing only the port cannot silently wipe a credential the field never showed.
+     *
+     * Editing the active route applies it at once: a saved address the app is not dialling is the
+     * confusing state, not the safe one.
+     */
+    fun saveProxyProfile(
+        id: String?,
+        label: String,
+        type: String,
+        host: String,
+        port: Int,
+        username: String,
+        password: String?,
+        secret: String?,
+        onResult: (String?) -> Unit
+    ) {
+        val trimmedHost = host.trim()
+        if (trimmedHost.isEmpty()) {
+            deliver { onResult("请填写代理服务器地址。") }
+            return
+        }
+        if (port !in 1..65535) {
+            deliver { onResult("端口需要在 1 到 65535 之间。") }
+            return
+        }
+        val profiles = settings.proxyProfiles()
+        val existing = id?.takeIf { it.isNotEmpty() }?.let { wanted -> profiles.firstOrNull { it.id == wanted } }
+        val profile = ProxyProfilePayload(
+            id = existing?.id ?: newProxyId(),
+            label = label.trim(),
+            type = type,
+            host = trimmedHost,
+            port = port,
+            username = username.trim(),
+            // null keeps whatever was stored, even when the address changed: an edited host with a
+            // wiped password fails auth and says so, while a silently cleared one looks like the
+            // server rejecting a credential the user never touched.
+            password = password ?: existing?.password.orEmpty(),
+            secret = secret ?: existing?.secret.orEmpty(),
+        )
+        if (profile.toProxy() == null) {
+            deliver { onResult("这个代理类型 TeleDrive 无法使用。") }
+            return
+        }
+        val next = if (existing == null) {
+            profiles + profile
+        } else {
+            profiles.map { if (it.id == existing.id) profile else it }
+        }
+        scope.launch {
+            settings.setProxyProfiles(next)
+            // A changed route invalidates the old measurement: it was taken through different bytes.
+            proxyTests = proxyTests - profile.id
+            val failure = if (settings.activeProxyId() == profile.id) applyProxyAndReport() else null
+            deliver { onResult(failure) }
+        }
+    }
+
+    /** Forgets one route. Deleting the active one falls back to a direct connection. */
+    fun deleteProxyProfile(id: String, onResult: (String?) -> Unit) {
+        scope.launch {
+            settings.setProxyProfiles(settings.proxyProfiles().filterNot { it.id == id })
+            proxyTests = proxyTests - id
+            val wasActive = settings.activeProxyId() == id
+            if (wasActive) settings.setActiveProxyId("")
+            val failure = if (wasActive) applyProxyAndReport() else null
+            deliver { onResult(failure) }
+        }
+    }
+
+    /**
+     * Turns one route on, or every route off when [id] is null.
+     *
+     * Switching is one action on purpose: saving and enabling separately is what leaves the app
+     * looking configured while dialling directly - the state that is hardest to diagnose from the
+     * outside. Reconnecting immediately is the other half; TDLib keeps existing sockets open, so a
+     * new route does not take effect until the old connection is dropped.
+     */
+    fun activateProxyProfile(id: String?, onResult: (String?) -> Unit) {
+        scope.launch {
+            val wanted = id?.takeIf { it.isNotEmpty() }
+            if (wanted != null) {
+                val profile = settings.proxyProfiles().firstOrNull { it.id == wanted }
+                if (profile == null || !profile.isConfigured) {
+                    deliver { onResult("这个代理还没填完整。") }
+                    return@launch
+                }
+            }
+            settings.setActiveProxyId(wanted.orEmpty())
+            val failure = applyProxyAndReport()
+            deliver { onResult(failure) }
+        }
+    }
+
+    /**
+     * Pings one route and records how long it took, or why it failed.
+     *
+     * The test does not switch the active route: measuring a candidate and dialling through it are
+     * separate decisions, and a test that silently reconnected would drop whatever was uploading.
+     * The error goes back as the callback's string, which is also what the row shows.
+     */
+    fun testProxyProfile(id: String, onResult: (String?) -> Unit) {
+        scope.launch {
+            val profile = settings.proxyProfiles().firstOrNull { it.id == id }
+            val proxy = profile?.toProxy()
+            if (proxy == null) {
+                deliver { onResult("这个代理还没填完整。") }
+                return@launch
+            }
+            val outcome = client.measureProxy(proxy)
+            proxyTests = proxyTests + (id to outcome)
+            deliver { onResult(outcome.error) }
+        }
+    }
+
+    /** Ids only need to be unique on this device; the random tail keeps two quick adds apart. */
+    private fun newProxyId(): String {
+        proxyIdCounter += 1
+        return "p" + proxyIdCounter + "-" + kotlin.random.Random.nextLong(0L, Long.MAX_VALUE).toString(36)
     }
 
     // ---- files ----------------------------------------------------------------------------
@@ -4246,6 +4418,29 @@ data class ProxySnapshot(
     val username: String,
     val hasPassword: Boolean,
     val hasSecret: Boolean
+)
+
+/**
+ * One route as the list shows it.
+ *
+ * [latencyMillis] and [error] describe the last test in this session; both null with [tested] false
+ * means "never tested", which is a different answer from a test that failed, and the row draws them
+ * differently. [hasPassword] rather than the password: the list never needs the secret to draw a row.
+ */
+data class ProxyProfileSnapshot(
+    val id: String,
+    val label: String,
+    val type: String,
+    val host: String,
+    val port: Int,
+    val username: String,
+    val hasPassword: Boolean,
+    val hasSecret: Boolean,
+    val active: Boolean,
+    /** Round-trip time from the last test in this session; only meaningful when [tested]. */
+    val latencyMillis: Long = 0,
+    val error: String? = null,
+    val tested: Boolean = false,
 )
 
 data class DownloadSnapshot(

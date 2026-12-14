@@ -1,0 +1,59 @@
+# TeleDrive iOS 改动清单
+
+本文记录 iOS 端相对上游（Android/桌面共用 `shared`）所做的全部改动，按功能分组。上游代码在 `shared/src/commonMain` 与 `android/`、`desktop/`，iOS 侧代码在 `shared/src/iosMain`、`iosApp/Sources`。
+
+---
+
+## 1. iOS 工程与构建
+
+- 新增 `iosApp/`（SwiftUI）与 `.github/workflows/ios.yml`：在 `macos-26` 上编译 TDLib（缓存命中时跳过）、`linkReleaseFrameworkIosArm64`、`xcodebuild` 出 **unsigned IPA**，产物上传到 Actions artifact 并发布为 GitHub Release 资产。
+- `shared` 增加 `iosArm64` / `iosSimulatorArm64` / `iosX64` 三个目标，`iosMain` 源集手写挂到 `commonMain`（仓库关闭了默认层级模板）。
+- `scripts/build-tdlib-ios.sh`：为 iOS 预编译 `libtdjson.a`，CI 按脚本哈希缓存。
+- `IOS_BUILD.md`：本地构建与签名说明。
+
+## 2. 跨平台加密（与 Android/桌面逐字节兼容）
+
+- `commonMain` 新增纯 Kotlin 实现：`EncryptedStream`（AES-256-GCM 分块容器，`TDE1` 头、1 MiB 分块）、`AesGcm`、`AesKeySchedule`、`Sha256`（含 PBKDF2-HMAC-SHA256）、`PortablePassphraseKdf`、`PortableKeyBackupCodec`（`TDKB` 备份容器）、`PortableManifestCodec`（caption 里的 `td1:` / `tde1:` 清单）。
+- iOS 侧接线：`IosWrappedKeyRepository`（内容密钥用根密钥包裹后落盘）、`RootKeyMaterial` / `RootKeyCredentialCipher`（Keychain + 容器镜像双写）、`IosFileCrypto`。
+- 上传可选择加密：加密时以 `.tde` 容器与 `application/octet-stream` 上传，caption 写入清单；下载时按清单解密，**解密成功才显示完成**。
+- 设置页：加密开关（无密钥备份时拒绝开启）、密钥备份创建/恢复（口令 ≥ 12 位）。
+
+## 3. 驱动器与文件
+
+- 驱动器列表：本地缓存优先渲染（冷启动不再白屏等待），再按需刷新；支持新建、重命名、删除。
+- 文件列表：分页加载、下拉刷新、搜索、网格/列表切换；文件详情页（大小、类型、日期）。
+- 文件夹：`#teledrive-folders` 索引消息 + 逐层下钻 + 面包屑导航；在任意子目录里新建文件夹/上传都落在当前目录；支持重命名文件夹、移动文件夹（含其全部子项）。
+- 文件操作：重命名、移动到其它文件夹、下载到「文件」App 可访问的目录、删除。
+- 回收站：文件与文件夹删除都进回收站（caption 标记），可恢复（文件夹连同子文件一起回来）、可展开查看文件夹内的文件、可清空。
+- 图库：按图片/视频聚合浏览，支持缩略图与全屏预览。
+- 媒体预览：图片/视频/GIF 全屏查看，支持缩放与分享；解密文件在预览前完成解密。
+- 上传：进度、队列、取消、重试、断点式分块（TDLib 自带）。
+- 索引：一键扫描驱动器，统计文件数与总大小，边扫边更新进度。
+- 下载历史：`IosDownloadHistory` 记录已下载文件，失效记录自动清理。
+
+## 4. 登录与连接
+
+- 登录流程：API ID/Hash、手机号、验证码、两步验证密码；验证码错误/过期/需要重发都有明确提示（不再静默挂起）；「返回上一步」立即生效并可重新发送。
+- 凭据持久化：API ID/Hash、手机号、数据库密钥存 Keychain，重启后自动恢复登录。
+- TDLib 连接池：`applyProxy` / `reconnect` 复用同一实例，换代理不重建客户端。
+- 代理（多线路管理，最新）
+  - 支持保存**多个**代理配置，每条可命名；
+  - 列表中点选即启用，启用后立刻重连 TDLib；
+  - 每条可单独「测试」，显示延迟（毫秒）或失败原因（超时 / 拒绝连接 / 需要认证 / 服务器错误，附错误码）；
+  - 左滑可编辑、测试、删除；删除当前启用项自动回到直连；
+  - 兼容 `tg://proxy`、`t.me/proxy`、`tg://socks`、`t.me/socks` 链接导入；
+  - 旧版本保存的单条代理在首次启动时自动迁移进列表。
+
+## 5. 日志与性能
+
+- 未处理 update 不再逐条打印（原先每次启动约 35 行），改为每 500 条输出一次汇总。
+- 驱动器文件计数：记账文档（文件夹索引、密钥备份）的数量结果按会话缓存，上传后失效；单次查询超时从 45 秒降到 12 秒，超时只让徽标少减一个，不再拖住整个列表。
+- 驱动器刷新：`searchChatsOnServer` 超时不再让整次刷新失败，自动回落到本地已加载的聊天列表。
+- 日志文件滚动：单文件上限 + 尾部读取，避免 UI 卡死在巨大的日志上。
+
+## 6. 界面
+
+- 驱动器 → 文件 → 预览 的三级导航；文件夹内继续下钻，顶部面包屑可回跳。
+- 底部分段控件切换「文件 / 图库」；回收站与设置从工具栏进入。
+- 上传历史页：查看进行中与已完成的上传，可取消、重试、清理记录。
+- 设置页：驱动器通道、加密、密钥备份、代理、诊断、浏览方式、版本信息。

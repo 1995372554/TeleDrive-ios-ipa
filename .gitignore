@@ -39,3 +39,13 @@ dist/
 # Local IPA verification downloads and extraction
 /build-verify/
 /dist/
+
+# local build-verification scratch
+*.ps1
+verify2.py
+checkbalance.py
+chk.py
+build*.log
+_ktverify/
+build-verify/
+

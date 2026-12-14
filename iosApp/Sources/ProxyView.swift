@@ -1,15 +1,16 @@
 import SwiftUI
 import Shared
 
-/// The proxy screen.
+/// The proxy screen: every saved route, one of them dialled.
 ///
-/// A saved route has to live in the app, not in TDLib: resetting the account wipes the session
-/// database, and a route stored only there would vanish exactly when the network is blocking the
-/// user and they need it most.
+/// Routes live in the app, not in TDLib: resetting the account wipes the session database, and a
+/// route stored only there would vanish exactly when the network is blocking the user and they
+/// need it most.
 ///
-/// Entering a route and dialling through it are two separate switches here, matching the JVM build.
-/// A user who is temporarily on an open network can switch the route off without deleting the host
-/// and password, which is the state that makes retyping a SOCKS5 credential every trip so annoying.
+/// A list rather than one form, because the routes are not alternatives to retype: one works from
+/// home, one works on a carrier network, one is a friend's server that is only up sometimes. Each
+/// row can be tested on its own, and switching to it reconnects TDLib's sockets immediately - a
+/// route change that waits for the next launch is a route change nobody believes took effect.
 struct ProxySettingsView: View {
     /// The variant names, spelled out here rather than read from `ProxyPayload.companion`.
     ///
@@ -23,10 +24,223 @@ struct ProxySettingsView: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
 
-    @State private var type: String = ProxySettingsView.typeSocks5
-    @State private var host = ""
-    @State private var port = ""
-    @State private var username = ""
+    /// Set while a row's activate or test request is in flight, so the row can show a spinner and
+    /// the rest of the list cannot be tapped into a half-applied state.
+    @State private var busyId: String?
+    @State private var testingId: String?
+    @State private var adding = false
+    /// The row being edited. Held by id rather than by object so a reload does not leave the sheet
+    /// pointing at a value that no longer exists.
+    @State private var editingId: String?
+    @State private var message: String?
+
+    private var activeProfile: ProxyProfileSnapshot? {
+        model.proxies.first { $0.active }
+    }
+
+    var body: some View {
+        NavigationStack {
+            List {
+                routesSection
+                actionsSection
+                if let message {
+                    Section { Text(message).foregroundStyle(.red) }
+                }
+            }
+            .navigationTitle("代理")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .task { model.reloadProxyProfiles() }
+            .sheet(isPresented: $adding) {
+                ProxyEditorView(profile: nil)
+            }
+            .sheet(isPresented: Binding(
+                get: { editingId != nil },
+                set: { if !$0 { editingId = nil } }
+            )) {
+                if let id = editingId, let profile = model.proxies.first(where: { $0.id == id }) {
+                    ProxyEditorView(profile: profile)
+                }
+            }
+        }
+    }
+
+    // MARK: - Sections
+
+    @ViewBuilder
+    private var routesSection: some View {
+        Section {
+            if model.proxies.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("还没有保存任何代理")
+                        .font(.subheadline)
+                    Text("没有代理时 TeleDrive 直连 Telegram。网络连不上时再把线路加到这里。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 4)
+            } else {
+                ForEach(model.proxies, id: \.id) { profile in
+                    row(profile)
+                }
+                .onDelete(perform: delete)
+            }
+        } header: {
+            Text("已保存的代理")
+        } footer: {
+            Text(activeProfile == nil
+                 ? "当前是直连。点一个代理即可切换，切换会立刻重连。"
+                 : "当前通过「\(activeProfile?.label ?? "")」连接。左滑可测试或删除。")
+        }
+    }
+
+    private func row(_ profile: ProxyProfileSnapshot) -> some View {
+        Button {
+            activate(profile)
+        } label: {
+            HStack(spacing: 12) {
+                Image(systemName: profile.active ? "largecircle.fill.circle" : "circle")
+                    .foregroundStyle(profile.active ? Color.accentColor : Color.secondary)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text(profile.label)
+                        .foregroundStyle(.primary)
+                    Text(endpoint(profile))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    resultLine(profile)
+                }
+                Spacer()
+                if busyId == profile.id || testingId == profile.id {
+                    ProgressView()
+                }
+            }
+        }
+        .disabled(busyId != nil || testingId != nil)
+        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+            Button(role: .destructive) {
+                delete(profile)
+            } label: {
+                Label("删除", systemImage: "trash")
+            }
+            Button {
+                test(profile)
+            } label: {
+                Label("测试", systemImage: "bolt.horizontal")
+            }
+            .tint(.blue)
+            Button {
+                editingId = profile.id
+            } label: {
+                Label("编辑", systemImage: "pencil")
+            }
+            .tint(.orange)
+        }
+    }
+
+    @ViewBuilder
+    private var actionsSection: some View {
+        Section {
+            Button {
+                adding = true
+            } label: {
+                Label("添加代理", systemImage: "plus.circle")
+            }
+            .disabled(busyId != nil)
+
+            if activeProfile != nil {
+                Button {
+                    activate(nil)
+                } label: {
+                    Label("切换为直连", systemImage: "wifi")
+                }
+                .disabled(busyId != nil)
+            }
+        } footer: {
+            Text("测试只测量连通性和延迟，不会切换当前使用的代理；切换才会立刻重连一次，正在传输的文件会中断。")
+        }
+    }
+
+    @ViewBuilder
+    private func resultLine(_ profile: ProxyProfileSnapshot) -> some View {
+        if let error = profile.error {
+            Text(error)
+                .font(.caption2)
+                .foregroundStyle(.orange)
+                .lineLimit(2)
+        } else if profile.tested && profile.latencyMillis > 0 {
+            Text("延迟 \(profile.latencyMillis) ms")
+                .font(.caption2)
+                .foregroundStyle(.green)
+        } else if profile.tested {
+            Text("已测试")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func endpoint(_ profile: ProxyProfileSnapshot) -> String {
+        let kind = ProxyEditorView.displayName(of: profile.type)
+        return "\(kind) · \(profile.host):\(profile.port)"
+    }
+
+    // MARK: - Actions
+
+    private func activate(_ profile: ProxyProfileSnapshot?) {
+        message = nil
+        busyId = profile?.id ?? ""
+        model.activateProxyProfile(profile?.id) { error in
+            busyId = nil
+            message = error
+        }
+    }
+
+    private func test(_ profile: ProxyProfileSnapshot) {
+        message = nil
+        testingId = profile.id
+        model.testProxyProfile(profile.id) { error in
+            testingId = nil
+            if let error {
+                message = error
+            }
+        }
+    }
+
+    private func delete(_ profile: ProxyProfileSnapshot) {
+        message = nil
+        busyId = profile.id
+        model.deleteProxyProfile(profile.id) { error in
+            busyId = nil
+            message = error
+        }
+    }
+
+    private func delete(at offsets: IndexSet) {
+        for index in offsets {
+            delete(model.proxies[index])
+        }
+    }
+}
+
+/// The add/edit form for one route.
+///
+/// This is the single-route form the screen used to be, now reachable per row. [profile] nil means
+/// a new row; anything else edits that row in place, which is what keeps a name, an id and any test
+/// result together across an edit.
+struct ProxyEditorView: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+
+    let profile: ProxyProfileSnapshot?
+
+    @State private var label: String
+    @State private var type: String
+    @State private var host: String
+    @State private var port: String
+    @State private var username: String
     @State private var password = ""
     @State private var secret = ""
     /// Set once the user types in a credential field, so an untouched field means "keep the stored
@@ -36,20 +250,36 @@ struct ProxySettingsView: View {
     @State private var link = ""
     @State private var busy = false
     @State private var message: String?
-    /// Set once the stored route has been copied into the form, so later snapshot reloads do not
-    /// overwrite what the user is typing.
-    @State private var loaded = false
 
-    private var snapshot: ProxySnapshot? { model.proxy }
+    init(profile: ProxyProfileSnapshot?) {
+        self.profile = profile
+        let storedType = profile?.type ?? ""
+        _label = State(initialValue: profile?.label ?? "")
+        _type = State(initialValue: storedType.isEmpty ? ProxySettingsView.typeSocks5 : storedType)
+        _host = State(initialValue: profile?.host ?? "")
+        _port = State(initialValue: (profile?.port ?? 0) > 0 ? String(profile?.port ?? 0) : "")
+        _username = State(initialValue: profile?.username ?? "")
+    }
+
+    /// The stored values decide the placeholders: an untouched password field must read "已保存"
+    /// rather than look empty, or the user retypes a password that was never lost.
+    private var hasStoredPassword: Bool { profile?.hasPassword ?? false }
+    private var hasStoredSecret: Bool { profile?.hasSecret ?? false }
 
     private var isMtproto: Bool { type == ProxySettingsView.typeMtproto }
+
+    static func displayName(of type: String) -> String {
+        switch type {
+        case ProxySettingsView.typeMtproto: return "MTPROTO"
+        case ProxySettingsView.typeHttp: return "HTTP"
+        default: return "SOCKS5"
+        }
+    }
 
     var body: some View {
         NavigationStack {
             Form {
-                if let snapshot, snapshot.configured {
-                    statusSection(snapshot)
-                }
+                nameSection
                 typeSection
                 serverSection
                 credentialSection
@@ -59,47 +289,29 @@ struct ProxySettingsView: View {
                 }
                 actionSection
             }
-            .navigationTitle("代理")
+            .navigationTitle(profile == nil ? "添加代理" : "编辑代理")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .navigationBarTrailing) {
-                    Button("完成") { dismiss() }
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("取消") { dismiss() }
                 }
-            }
-            .task {
-                model.reloadProxy()
-                fillFromSnapshot()
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("保存") { save() }
+                        .disabled(busy
+                                  || host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                                  || Int(port) == nil)
+                }
             }
         }
     }
 
     // MARK: - Sections
 
-    @ViewBuilder
-    private func statusSection(_ snapshot: ProxySnapshot) -> some View {
+    private var nameSection: some View {
         Section {
-            Toggle(isOn: Binding(
-                get: { model.proxy?.enabled ?? false },
-                set: { value in
-                    busy = true
-                    model.setProxyEnabled(value) { error in
-                        busy = false
-                        message = error
-                    }
-                }
-            )) {
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("通过代理连接")
-                    Text("关闭后仍保留上面的地址与凭据，只是暂时直连。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-            }
-            .disabled(busy)
+            TextField("名称（例如 家里、公司）", text: $label)
         } footer: {
-            Text(snapshot.enabled
-                 ? "当前已通过 \(snapshot.host):\(snapshot.port) 连接。"
-                 : "代理已保存但未启用，当前是直连。")
+            Text("名称只用于在这个列表里认出这条线路，留空会显示成地址。")
         }
     }
 
@@ -135,8 +347,7 @@ struct ProxySettingsView: View {
     private var credentialSection: some View {
         if isMtproto {
             Section {
-                SecureField(placeholder(hint: "密钥（secret）",
-                                       stored: snapshot?.hasSecret ?? false),
+                SecureField(placeholder(hint: "密钥（secret）", stored: hasStoredSecret),
                             text: $secret)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -153,8 +364,7 @@ struct ProxySettingsView: View {
                 TextField("用户名（可选）", text: $username)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
-                SecureField(placeholder(hint: "密码（可选）",
-                                       stored: snapshot?.hasPassword ?? false),
+                SecureField(placeholder(hint: "密码（可选）", stored: hasStoredPassword),
                             text: $password)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
@@ -182,45 +392,27 @@ struct ProxySettingsView: View {
         } header: {
             Text("从链接导入")
         } footer: {
-            Text("链接只会填进上面的表单，不会立刻保存——你仍然可以改端口或凭据后再按「保存并使用」。")
+            Text("链接只会填进上面的表单，不会立刻保存——你仍然可以改端口或凭据后再保存。")
         }
     }
 
-    @ViewBuilder
     private var actionSection: some View {
         Section {
             Button {
                 save()
             } label: {
-                Label("保存并使用", systemImage: "checkmark.circle")
+                Label("保存", systemImage: "checkmark.circle")
             }
             .disabled(busy
                       || host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                       || Int(port) == nil)
-
-            if snapshot?.configured == true {
-                Button(role: .destructive) {
-                    busy = true
-                    model.clearProxy { error in
-                        busy = false
-                        message = error
-                        if error == nil {
-                            resetFields()
-                            model.reloadProxy()
-                        }
-                    }
-                } label: {
-                    Label("删除代理并直连", systemImage: "trash")
-                }
-                .disabled(busy)
-            }
         } footer: {
-            Text("保存后会立刻重连一次，让新的路由生效。正在传输的文件会中断，需要重新开始。")
+            Text("如果这条正是当前使用的代理，保存后会立刻重连一次，正在传输的文件会中断。")
         }
     }
 
     private var secretFooter: String {
-        if snapshot?.hasSecret == true && !secretEdited {
+        if hasStoredSecret && !secretEdited {
             return "已保存密钥。留空则继续使用它；输入新的会覆盖。"
         }
         return "密钥由代理服务商提供，通常是一长串十六进制字符。"
@@ -231,36 +423,6 @@ struct ProxySettingsView: View {
     }
 
     // MARK: - Actions
-
-    /// Copies the stored route into the form, once per open.
-    ///
-    /// Deliberately one-shot: re-filling on every snapshot reload would overwrite what the user is
-    /// typing the moment a toggle flips.
-    private func fillFromSnapshot() {
-        guard !loaded, let snapshot, snapshot.configured else { return }
-        loaded = true
-        type = snapshot.type.isEmpty ? ProxySettingsView.typeSocks5 : snapshot.type
-        host = snapshot.host
-        port = snapshot.port > 0 ? String(snapshot.port) : ""
-        username = snapshot.username
-        password = ""
-        secret = ""
-        passwordEdited = false
-        secretEdited = false
-    }
-
-    private func resetFields() {
-        loaded = true
-        type = ProxySettingsView.typeSocks5
-        host = ""
-        port = ""
-        username = ""
-        password = ""
-        secret = ""
-        link = ""
-        passwordEdited = false
-        secretEdited = false
-    }
 
     private func applyLink() {
         message = nil
@@ -274,12 +436,14 @@ struct ProxySettingsView: View {
         username = parsed.username
         password = parsed.password
         secret = parsed.secret
-        loaded = true
         // The link carries its credentials in plaintext, so they count as freshly entered -
         // otherwise a nil would mean "keep the stored value" and the link's value would be dropped.
         secretEdited = !parsed.secret.isEmpty
         passwordEdited = !parsed.password.isEmpty
-        message = "已填入链接里的设置，确认后点「保存并使用」。"
+        if label.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            label = parsed.host
+        }
+        message = "已填入链接里的设置，确认后点「保存」。"
     }
 
     private func save() {
@@ -289,20 +453,18 @@ struct ProxySettingsView: View {
             return
         }
         busy = true
-        model.saveProxy(type: type,
-                        host: host,
-                        port: Int32(portValue),
-                        username: username,
-                        password: passwordEdited ? password : nil,
-                        secret: secretEdited ? secret : nil) { error in
+        model.saveProxyProfile(id: profile?.id,
+                               label: label,
+                               type: type,
+                               host: host,
+                               port: Int32(portValue),
+                               username: username,
+                               password: passwordEdited ? password : nil,
+                               secret: secretEdited ? secret : nil) { error in
             busy = false
             message = error
             if error == nil {
-                password = ""
-                secret = ""
-                passwordEdited = false
-                secretEdited = false
-                model.reloadProxy()
+                dismiss()
             }
         }
     }

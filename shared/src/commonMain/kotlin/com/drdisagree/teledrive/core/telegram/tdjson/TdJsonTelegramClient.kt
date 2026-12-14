@@ -86,6 +86,20 @@ class TdJsonTelegramClient(
     /** Per-type counts for update kinds this client does not handle; see [onUpdate]. */
     private val unknownUpdateCounts = mutableMapOf<String, Int>()
 
+    /** How many ignored updates have arrived in total; drives the periodic summary line. */
+    private var unknownUpdateTotal: Int = 0
+
+    /**
+     * Cached answer to "how many bookkeeping documents does this drive hold", per chat and name.
+     *
+     * That count is subtracted from the drive's badge, and finding it costs a search that can run
+     * for tens of seconds on a slow link. It changes only when the client itself writes a folder
+     * index or a key backup, so it is dropped on the next successful upload rather than re-asked on
+     * every refresh - which is what made opening the drive list feel like waiting for a timeout.
+     */
+    @kotlin.concurrent.Volatile
+    private var internalCountCache: Map<String, Int> = emptyMap()
+
     /**
      * Every chat TDLib has announced this session, by id: its title and its type name.
      *
@@ -288,14 +302,25 @@ class TdJsonTelegramClient(
 
             else -> {
                 // One line per ignored update is what turned a day of use into 185k lines and 15 MB,
-                // with the upload lines that actually mattered buried inside it. Counting per type
-                // keeps the signal - "something is arriving that we do not handle" - without the
-                // volume. The receive loop is single-threaded, so a plain map is enough.
+                // with the upload lines that actually mattered buried inside it. Logging the first
+                // sighting of each type was still ~35 lines per launch, every launch, because TDLib
+                // replays the same banner updates on every connect - so only an occasional summary
+                // is written, and only when the volume is worth a line.
                 val key = type ?: "<none>"
                 val count = (unknownUpdateCounts[key] ?: 0) + 1
                 unknownUpdateCounts[key] = count
-                if (count == 1 || count % UNKNOWN_UPDATE_LOG_EVERY == 0) {
-                    SafeLog.d(TAG, "unhandled update $key (#$count)")
+                unknownUpdateTotal += 1
+                if (unknownUpdateTotal % UNKNOWN_UPDATE_SUMMARY_EVERY == 0) {
+                    val top = unknownUpdateCounts.entries
+                        .sortedByDescending { it.value }
+                        .take(3)
+                        .joinToString(", ") { it.key + " x" + it.value }
+                    SafeLog.d(
+                        TAG,
+                        "ignored $unknownUpdateTotal update(s) in ${
+                            unknownUpdateCounts.size
+                        } type(s); most frequent: $top",
+                    )
                 }
             }
         }
@@ -583,6 +608,69 @@ class TdJsonTelegramClient(
         )
     }
 
+    /**
+     * Times one ping through [proxy] and reports why it failed instead of throwing.
+     *
+     * Separate from [testProxy], which answers "does this route work" and leaves the reply unread -
+     * all the older screen needed. A screen that shows a number needs the number, and a screen that
+     * shows a reason needs the error text, so this one returns both rather than one or the other.
+     *
+     * The elapsed wall clock is used in preference to pingProxy's own `seconds` field, which is
+     * rounded to whole seconds: a 340 ms proxy would be reported as 0 s, and "0 毫秒" reads as a bug.
+     */
+    suspend fun measureProxy(proxy: TelegramProxy): ProxyTestOutcome {
+        val started = TimeSource.Monotonic.markNow()
+        val reply = try {
+            engine.send(
+                TdRequestBuilder("pingProxy").obj("proxy", proxyObject(proxy)),
+                timeout = 60.seconds,
+                allowError = true,
+            )
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            return ProxyTestOutcome(error = proxyFailureText(failure))
+        }
+        val elapsed = started.elapsedNow().inWholeMilliseconds
+        if (reply.typeName() == "error") {
+            val code = reply.intOrNull("code") ?: 0
+            val message = reply.stringOrNull("message") ?: "unknown error"
+            return ProxyTestOutcome(
+                code = code,
+                error = proxyErrorText(code, message),
+                retryAfterSeconds = reply.intOrNull("retry_after"),
+            )
+        }
+        return ProxyTestOutcome(latencyMillis = elapsed)
+    }
+
+    /** A thrown failure, phrased so the reason is readable without the stack. */
+    private fun proxyFailureText(failure: Exception): String = when (failure) {
+        is TelegramException -> proxyErrorText(failure.code, failure.message.orEmpty())
+        else -> failure.message ?: failure.toString()
+    }
+
+    /**
+     * Telegram's wording plus the one thing it leaves implicit: which part of the route failed.
+     *
+     * The raw message is kept - it is what a searchable support thread contains - and the Chinese
+     * prefix only names the usual causes so a user who has never read a TDLib error still knows
+     * whether to look at the port, the password or the clock.
+     */
+    private fun proxyErrorText(code: Int, message: String): String {
+        val hint = when {
+            code == 429 -> "请求过于频繁，稍后再试"
+            code == 401 || message.contains("Unauthorized", ignoreCase = true) -> "服务器拒绝了用户名或密码"
+            message.contains("timed out", ignoreCase = true) ||
+                message.contains("timeout", ignoreCase = true) -> "连接超时，地址或端口可能不通"
+            message.contains("refused", ignoreCase = true) -> "连接被拒绝，端口可能没有服务"
+            message.contains("Unable to connect", ignoreCase = true) -> "无法连接到代理服务器"
+            message.contains("Wrong", ignoreCase = true) -> "代理参数不被接受"
+            else -> "代理不可用"
+        }
+        return "$hint：$message (code $code)"
+    }
+
     /** formattedText with no entities, which is what plain bodies always need. */
     private fun formattedText(text: String): TdJson.Obj = tdObject("formattedText") {
         it.str("text", text)
@@ -749,13 +837,21 @@ class TdJsonTelegramClient(
     /** Server search first: it answers before the local chat list has synced after sign in. */
     private suspend fun collectSearchResults(into: MutableSet<Long>) {
         for (type in listOf("searchChatsOnServer", "searchChats")) {
-            val found = engine.send(
-                TdRequestBuilder(type)
-                    .str("query", STORAGE_TITLE)
-                    .raw("type_filter", TdJson.Null)
-                    .int("limit", CHAT_SEARCH_LIMIT),
-                allowError = true,
-            )
+            // One source is allowed to fail. A server search that times out used to throw straight
+            // past refreshDrives and be reported as "drive refresh failed", even though the local
+            // chat list - already loaded on this device - would have found the same drives.
+            val found = runCatching {
+                engine.send(
+                    TdRequestBuilder(type)
+                        .str("query", STORAGE_TITLE)
+                        .raw("type_filter", TdJson.Null)
+                        .int("limit", CHAT_SEARCH_LIMIT),
+                    allowError = true,
+                )
+            }.getOrElse {
+                SafeLog.d(TAG, "$type skipped: " + (it.message ?: it::class.simpleName))
+                continue
+            }
             if (found.typeName() == "error") {
                 SafeLog.d(TAG, "$type failed: " + (found.stringOrNull("message") ?: "?"))
                 continue
@@ -1014,21 +1110,35 @@ class TdJsonTelegramClient(
      * `total_count` far more cheaply than paging through them.
      */
     private suspend fun searchCount(chatId: Long, query: String): Int {
-        val found = engine.send(
-            TdRequestBuilder("searchChatMessages")
-                .num("chat_id", chatId)
-                .raw("topic_id", TdJson.Null)
-                .str("query", query)
-                .raw("sender_id", TdJson.Null)
-                .num("from_message_id", 0)
-                .int("offset", 0)
-                .int("limit", 1)
-                .obj("filter", tdObject("searchMessagesFilterDocument")),
-            allowError = true,
-            timeout = 45.seconds,
-        )
-        if (found.typeName() == "error") return 0
-        return found.intOrNull("total_count") ?: 0
+        val key = chatId.toString() + ":" + query
+        internalCountCache[key]?.let { return it }
+        val found = runCatching {
+            engine.send(
+                TdRequestBuilder("searchChatMessages")
+                    .num("chat_id", chatId)
+                    .raw("topic_id", TdJson.Null)
+                    .str("query", query)
+                    .raw("sender_id", TdJson.Null)
+                    .num("from_message_id", 0)
+                    .int("offset", 0)
+                    .int("limit", 1)
+                    .obj("filter", tdObject("searchMessagesFilterDocument")),
+                allowError = true,
+                timeout = INTERNAL_COUNT_TIMEOUT,
+            )
+        }.getOrElse {
+            // A timeout here costs one file off the badge, which nobody notices; letting it throw
+            // would take the whole drive off the list, which everybody notices.
+            SafeLog.d(TAG, "bookkeeping count skipped: " + (it.message ?: it::class.simpleName))
+            return 0
+        }
+        if (found.typeName() == "error") {
+            SafeLog.d(TAG, "searchChatMessages failed: " + (found.stringOrNull("message") ?: "?"))
+            return 0
+        }
+        val value = found.intOrNull("total_count") ?: 0
+        internalCountCache = internalCountCache + (key to value)
+        return value
     }
 
     /**
@@ -2003,6 +2113,10 @@ class TdJsonTelegramClient(
             // makes the resulting row undownloadable.
             val settled = awaitUploadSettled(chatId, message)
             val finalDocument = settled ?: document
+            // The chat just gained a message, so any cached "how many bookkeeping documents" answer
+            // was taken against a different chat. Dropping the whole map is cheaper to reason about
+            // than tracking which names an upload could have added.
+            internalCountCache = emptyMap()
             trySend(
                 TelegramUploadEvent.Completed(finalDocument, uploadedConfirmed = settled != null),
             )
@@ -2206,7 +2320,16 @@ class TdJsonTelegramClient(
         const val UPLOAD_POLL_MS = 1_000L
 
         /** One log line per this many occurrences of an unhandled update type. */
-        const val UNKNOWN_UPDATE_LOG_EVERY = 1000
+        const val UNKNOWN_UPDATE_SUMMARY_EVERY = 500
+
+        /**
+         * How long a bookkeeping-document search may take before the subtraction is skipped.
+         *
+         * Shorter than the general request timeout on purpose: this number only trims a badge by a
+         * file or two, and spending 45 seconds on it per name and per refresh is what turned the
+         * drive list into a stall. A slightly high count is a much smaller lie than a frozen screen.
+         */
+        val INTERNAL_COUNT_TIMEOUT = 12.seconds
 
         /**
          * When to say, once, that an upload is still running.

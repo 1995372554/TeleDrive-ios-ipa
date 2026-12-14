@@ -79,6 +79,17 @@ internal class IosSettings(private val directories: IosStorageDirectories) {
          * display record only; the session itself lives in TDLib's database.
          */
         val account: AccountPayload = AccountPayload(),
+        /**
+         * Every route the user has saved, and which one is dialled.
+         *
+         * A list rather than the single [proxy] field: a route that works from home and one that
+         * works on a carrier network are not alternatives to type in again each time. [proxy] stays
+         * because it is what an older `settings.json` carries, and it is folded into this list the
+         * first time the list is read.
+         */
+        val proxyProfiles: List<ProxyProfilePayload> = emptyList(),
+        /** The id of the profile to dial; empty means "direct connection". */
+        val activeProxyId: String = "",
     )
 
     private val json = Json {
@@ -157,6 +168,52 @@ internal class IosSettings(private val directories: IosStorageDirectories) {
 
     fun clearProxy() = write(read().copy(proxy = ProxyPayload()))
 
+    /**
+     * Every saved route, oldest first.
+     *
+     * The first call on an install that predates this list folds the single stored route into it,
+     * so upgrading does not silently forget the proxy the user needed to reach Telegram at all. The
+     * write is guarded by the emptiness of the list itself, so it happens exactly once.
+     */
+    fun proxyProfiles(): List<ProxyProfilePayload> {
+        val current = read()
+        if (current.proxyProfiles.isNotEmpty()) return current.proxyProfiles
+        val legacy = current.proxy
+        if (!legacy.isConfigured) return emptyList()
+        val migrated = ProxyProfilePayload(
+            id = LEGACY_PROXY_ID,
+            label = legacy.host + ":" + legacy.port,
+            type = legacy.type,
+            host = legacy.host,
+            port = legacy.port,
+            username = legacy.username,
+            password = legacy.password,
+            secret = legacy.secret,
+        )
+        write(
+            current.copy(
+                proxyProfiles = listOf(migrated),
+                activeProxyId = if (legacy.enabled) LEGACY_PROXY_ID else "",
+            ),
+        )
+        return listOf(migrated)
+    }
+
+    fun setProxyProfiles(profiles: List<ProxyProfilePayload>) =
+        write(read().copy(proxyProfiles = profiles))
+
+    /** The id of the route to dial, or empty for a direct connection. */
+    fun activeProxyId(): String = read().activeProxyId
+
+    fun setActiveProxyId(id: String) = write(read().copy(activeProxyId = id))
+
+    /** The route to dial right now, or null when none is active or it cannot be built. */
+    fun activeProxy(): ProxyProfilePayload? {
+        val id = read().activeProxyId
+        if (id.isEmpty()) return null
+        return proxyProfiles().firstOrNull { it.id == id && it.isConfigured }
+    }
+
     private fun read(): Payload {
         cached?.let { return it }
         val bytes = readBytes(path()) ?: return Payload().also { cached = it }
@@ -194,6 +251,9 @@ internal class IosSettings(private val directories: IosStorageDirectories) {
 
         /** Upper bound on the cleanup list so a long failure run cannot bloat settings.json. */
         const val MAX_STAGING_LEFTOVERS: Int = 64
+
+        /** The id given to the single route an older build stored, when it is folded in. */
+        const val LEGACY_PROXY_ID: String = "legacy"
     }
 }
 
@@ -282,5 +342,50 @@ data class ProxyPayload(
             secret = proxy.secret.orEmpty(),
             enabled = enabled,
         )
+    }
+}
+
+/**
+ * One named route in the proxy list.
+ *
+ * [id] is what the list orders and selects by; it is generated when the row is created and never
+ * changes, so renaming a route keeps it active and keeps any test result attached to it. [label] is
+ * free text because "家里" and "公司 wifi" are what a person recognises, while a host:port pair is
+ * what they have to retype into a router page.
+ */
+@Serializable
+data class ProxyProfilePayload(
+    val id: String = "",
+    val label: String = "",
+    val type: String = ProxyPayload.TYPE_NONE,
+    val host: String = "",
+    val port: Int = 0,
+    val username: String = "",
+    val password: String = "",
+    val secret: String = "",
+) {
+
+    /** True when this can be dialled; a half-filled row still shows in the list but is not used. */
+    val isConfigured: Boolean
+        get() = id.isNotEmpty() && host.isNotEmpty() && port in 1..65535 && type != ProxyPayload.TYPE_NONE
+
+    /** What the row reads as when the user never gave it a name. */
+    val displayLabel: String
+        get() = label.ifBlank { if (host.isEmpty()) "未命名代理" else host + ":" + port }
+
+    fun toProxy(): TelegramProxy? = ProxyPayload(
+        type = type,
+        host = host,
+        port = port,
+        username = username,
+        password = password,
+        secret = secret,
+    ).toProxy()
+
+    companion object {
+
+        /** A new profile, with an id stable enough to survive a rename. */
+        fun create(id: String, label: String): ProxyProfilePayload =
+            ProxyProfilePayload(id = id, label = label)
     }
 }
