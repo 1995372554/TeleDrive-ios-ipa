@@ -655,7 +655,10 @@ class IosAppFacade(
             // The shell submits credentials and the number back to back, and the round trip that
             // walks TDLib from waitTdlibParameters to waitPhoneNumber has to finish first or TDLib
             // rejects the number with a 400.
-            val reached = withTimeoutOrNull(30.seconds) {
+            // Generous: a first launch on a big account can spend well over half a minute opening
+            // the encrypted database before TDLib answers the handshake. Timing out there and
+            // telling the user to check api_id/api_hash was pointing at the wrong thing.
+            val reached = withTimeoutOrNull(120.seconds) {
                 client.authState.first { it is TelegramAuthState.WaitingForPhoneNumber }
             }
             if (reached == null) {

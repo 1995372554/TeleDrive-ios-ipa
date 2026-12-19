@@ -271,13 +271,12 @@ class TdJsonTelegramClient(
                 }.onFailure {
                     SafeLog.w(TAG, "authorization state probe failed", it)
                 }.getOrNull() ?: return@repeat
-                // The request answers with the state object itself. A wait-for-parameters answer
-                // means the handshake is exactly where this probe started, so re-applying it would
-                // only repeat the log line without moving anything.
+                // The request answers with the state object itself. Hand it to the same handler the
+                // update path uses: if the handshake is still waiting for the parameters it sends
+                // them (parameterSent makes a repeat harmless), and every other state moves the
+                // client forward instead of leaving it at Initializing.
                 val stateObject = state as? TdJson.Obj ?: return@repeat
-                if (stateObject.typeName() != "authorizationStateWaitTdlibParameters") {
-                    applyAuthorizationState(stateObject)
-                }
+                applyAuthorizationState(stateObject)
             }
         }
     }
@@ -2494,7 +2493,7 @@ class TdJsonTelegramClient(
         val AUTH_WAIT: Duration = 30.seconds
 
         /** How many times the sign-in handshake re-reads the state before it believes it. */
-        const val AUTH_RESYNC_ATTEMPTS = 8
+        const val AUTH_RESYNC_ATTEMPTS = 20
 
         /** First probe runs almost at once; TDLib answers the parameters call immediately. */
         val AUTH_RESYNC_FIRST_DELAY: Duration = 500.milliseconds
