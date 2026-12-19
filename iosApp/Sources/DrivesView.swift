@@ -1587,25 +1587,31 @@ private struct FileTile: View {
                 open()
             }
         } label: {
-            VStack(alignment: .leading, spacing: 4) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8)
-                        .fill(Color.secondary.opacity(0.12))
-                    if let thumbnail {
-                        Image(uiImage: thumbnail)
-                            .resizable()
-                            .aspectRatio(contentMode: .fill)
-                            .clipShape(RoundedRectangle(cornerRadius: 8))
-                    } else {
-                        Image(systemName: isSaved ? "arrow.down.circle.fill" : "doc")
-                            .font(.title2)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-                // The same square the gallery uses: the thumbnail is cropped to the centre of
-                // the picture and the original ratio is kept for the viewer.
-                .aspectRatio(1, contentMode: .fit)
-                .clipped()
+                VStack(alignment: .leading, spacing: 4) {
+                    // The same square the gallery uses: the thumbnail is cropped to the centre of
+                    // the picture and the original ratio is kept for the viewer. The square is
+                    // drawn by a flexible empty shape, not by the ZStack itself - a stack that
+                    // holds a picture takes the picture's own size as ideal and the tile then
+                    // spills over its neighbours.
+                    Color.clear
+                        .aspectRatio(1, contentMode: .fit)
+                        .overlay {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 8)
+                                    .fill(Color.secondary.opacity(0.12))
+                                if let thumbnail {
+                                    Image(uiImage: thumbnail)
+                                        .resizable()
+                                        .aspectRatio(contentMode: .fill)
+                                } else {
+                                    Image(systemName: isSaved ? "arrow.down.circle.fill" : "doc")
+                                        .font(.title2)
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                        }
+                        .clipShape(RoundedRectangle(cornerRadius: 8))
+                        .clipped()
                 HStack(spacing: 3) {
                     if file.encrypted {
                         Image(systemName: file.locked ? "lock.slash" : "lock.fill")

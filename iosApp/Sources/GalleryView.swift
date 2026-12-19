@@ -98,6 +98,25 @@ struct GalleryView: View {
             ToolbarItem(placement: .cancellationAction) {
                 Button("完成") { dismiss() }
             }
+            // The prefetch switch lives on the gallery itself: it is only meaningful here, and a
+            // setting buried in Settings is one nobody finds.
+            ToolbarItem(placement: .primaryAction) {
+                Menu {
+                    Toggle(
+                        "打开后预加载相邻图片",
+                        isOn: Binding(
+                            get: { model.prefetchNeighbors },
+                            set: { enabled in
+                                model.setPrefetchNeighbors(enabled) { message in
+                                    if let message { model.lastError = message }
+                                }
+                            }
+                        )
+                    )
+                } label: {
+                    Image(systemName: "slider.horizontal.3")
+                }
+            }
         }
         .fullScreenCover(isPresented: Binding(
             get: { previewStart != nil },
@@ -161,7 +180,30 @@ private struct GalleryTile: View {
 
     var body: some View {
         Button(action: action) {
-            ZStack {
+            // The square is drawn by an empty, flexible shape first: a ZStack that holds a
+            // picture takes the picture's own size as its ideal size, so `.aspectRatio(1)` on
+            // it produced rectangles that spilled over their neighbours in the grid.
+            Color.clear
+                .aspectRatio(1, contentMode: .fit)
+                .overlay { tile }
+                .clipped()
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        // Keyed on the local copy as well as the id: a download finishing republishes the row with
+        // a path, and the preview only appears if this task runs again for that change.
+        .task(id: "\(file.messageId)|\(file.localPath ?? "")|\(model.previewRevision)") {
+            guard thumbnail == nil, file.wantsThumbnail else { return }
+            model.thumbnail(for: file) { data in
+                guard let data, let image = UIImage(data: data) else { return }
+                thumbnail = image
+            }
+        }
+    }
+
+    /// The picture and whatever sits on top of it, laid out inside the square.
+    private var tile: some View {
+        ZStack {
                 Rectangle()
                     .fill(Color.secondary.opacity(0.12))
                 if let thumbnail {
@@ -208,23 +250,6 @@ private struct GalleryTile: View {
                     }
                     .padding(4)
                 }
-            }
-            // Square, whatever the picture's own shape: a grid of mixed aspect ratios reads as a
-            // ragged wall. The fill crop keeps the centre, and the full-ratio original is what the
-            // viewer shows once the tile is tapped.
-            .aspectRatio(1, contentMode: .fit)
-            .clipped()
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        // Keyed on the local copy as well as the id: a download finishing republishes the row with
-        // a path, and the preview only appears if this task runs again for that change.
-        .task(id: "\(file.messageId)|\(file.localPath ?? "")|\(model.previewRevision)") {
-            guard thumbnail == nil, file.wantsThumbnail else { return }
-            model.thumbnail(for: file) { data in
-                guard let data, let image = UIImage(data: data) else { return }
-                thumbnail = image
-            }
         }
     }
 }

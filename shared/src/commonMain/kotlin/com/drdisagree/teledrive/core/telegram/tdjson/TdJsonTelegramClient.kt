@@ -1619,16 +1619,33 @@ class TdJsonTelegramClient(
         if (fromMessageId == 0L) {
             runCatching { openChat(chatId) }
         }
-        var messages = searchDocuments(chatId, fromMessageId, limit)
+        var found: List<TdJson.Obj>? = searchDocuments(chatId, fromMessageId, limit)
         var attempt = 0
-        while (fromMessageId == 0L && messages.isEmpty() && attempt < HISTORY_ATTEMPTS) {
+        while (fromMessageId == 0L && found != null && found.isEmpty() && attempt < HISTORY_ATTEMPTS) {
             // A channel created on another device finishes indexing its messages a few seconds
             // after sign-in. Retrying is cheaper than showing "Empty drive" to somebody whose
             // files are all still there.
             attempt++
             SafeLog.d(TAG, "No messages yet for $chatId (attempt $attempt); retrying")
             delay(HISTORY_RETRY_MS)
-            messages = searchDocuments(chatId, fromMessageId, limit)
+            found = searchDocuments(chatId, fromMessageId, limit)
+        }
+        // A search that never answered (the server side of search times out on a slow link) is
+        // not the same as an empty channel: the files are all still there. The local history
+        // answers at once, so it is what the list falls back to instead of an error card that
+        // says nothing about the drive.
+        val messages: List<TdJson.Obj> = found ?: run {
+            val cached = cachedHistory(chatId, fromMessageId, limit)
+            SafeLog.w(TAG, "search timed out for $chatId; local history holds ${cached.size} message(s)")
+            if (cached.isEmpty()) {
+                // Nothing local either. Say where the user stands instead of leaving the raw
+                // "Timed out after 1m 30s waiting for searchChatMessages" on screen.
+                throw TelegramException(
+                    -1,
+                    "Telegram 没有响应（读取驱动器超时）。请稍后下拉重试。",
+                )
+            }
+            cached
         }
         val documents = messages.mapNotNull { toRemoteDocument(chatId, it) }
         val oldest = messages.lastOrNull()?.longOrNull("id") ?: 0L
@@ -1638,35 +1655,77 @@ class TdJsonTelegramClient(
         )
         return RemoteDocumentPage(
             documents = documents,
-            nextFromMessageId = if (messages.size < limit) 0L else oldest,
+            // A page that came from the local cache is not proof that the drive ends here: the
+            // cursor stays set so the next page (once search answers again) is still asked for.
+            nextFromMessageId = if (found != null && messages.size < limit) 0L else oldest,
         )
     }
 
-    /** One server-side page of document messages; empty on any error rather than throwing. */
+    /**
+     * Reads messages straight out of TDLib's local database, without waiting for the network.
+     *
+     * Fallback for when the server search stalls: it shows what this device already knows about
+     * the drive rather than an error page that implies the files are gone.
+     */
+    private suspend fun cachedHistory(
+        chatId: Long,
+        fromMessageId: Long,
+        limit: Int,
+    ): List<TdJson.Obj> {
+        val history = runCatching {
+            engine.send(
+                TdRequestBuilder("getChatHistory")
+                    .num("chat_id", chatId)
+                    .num("from_message_id", fromMessageId)
+                    .int("offset", 0)
+                    .int("limit", limit)
+                    .bool("only_local", true),
+                allowError = true,
+                timeout = CACHED_HISTORY_TIMEOUT,
+            )
+        }.getOrNull() ?: return emptyList()
+        if (history.typeName() == "error") return emptyList()
+        return history.arrayOrNull("messages")?.asObjects() ?: emptyList()
+    }
+
+    /**
+     * One server-side page of document messages; null when the search did not answer.
+     *
+     * Null is kept apart from an empty list on purpose: the caller has to tell "the drive is
+     * empty" from "the search failed", and only the latter is worth a fallback.
+     */
     private suspend fun searchDocuments(
         chatId: Long,
         fromMessageId: Long,
         limit: Int,
         filterType: String = HISTORY_FILTER,
-    ): List<TdJson.Obj> {
-        val found = engine.send(
-            TdRequestBuilder("searchChatMessages")
-                .num("chat_id", chatId)
-                // topic_id, sender_id and filter are nullable; the filter is set so a channel
-                // that also holds plain text costs one empty page, not 50.
-                .raw("topic_id", TdJson.Null)
-                .str("query", "")
-                .raw("sender_id", TdJson.Null)
-                .num("from_message_id", fromMessageId)
-                .int("offset", 0)
-                .int("limit", limit)
-                .obj("filter", tdObject(filterType)),
-            allowError = true,
-            timeout = 90.seconds,
-        )
+    ): List<TdJson.Obj>? {
+        val found = runCatching {
+            engine.send(
+                TdRequestBuilder("searchChatMessages")
+                    .num("chat_id", chatId)
+                    // topic_id, sender_id and filter are nullable; the filter is set so a channel
+                    // that also holds plain text costs one empty page, not 50.
+                    .raw("topic_id", TdJson.Null)
+                    .str("query", "")
+                    .raw("sender_id", TdJson.Null)
+                    .num("from_message_id", fromMessageId)
+                    .int("offset", 0)
+                    .int("limit", limit)
+                    .obj("filter", tdObject(filterType)),
+                allowError = true,
+                timeout = DOCUMENT_SEARCH_TIMEOUT,
+            )
+        }.getOrElse { error ->
+            SafeLog.w(
+                TAG,
+                "searchChatMessages did not answer: " + (error.message ?: error::class.simpleName),
+            )
+            return null
+        }
         if (found.typeName() == "error") {
             SafeLog.w(TAG, "searchChatMessages failed: " + (found.stringOrNull("message") ?: "?"))
-            return emptyList()
+            return null
         }
         return found.arrayOrNull("messages")?.asObjects() ?: emptyList()
     }
@@ -2451,6 +2510,16 @@ class TdJsonTelegramClient(
         /** Pages of server search before an empty drive list is reported as truly empty. */
         const val HISTORY_ATTEMPTS = 4
         const val HISTORY_RETRY_MS = 1_200L
+
+        /**
+         * How long one page of `searchChatMessages` may take before the local history is used
+         * instead. Ninety seconds was the old value and it was long enough for the whole screen
+         * to sit on an error card that read "Timed out after 1m 30s"; the server answers a page
+         * in a second or two when the link is healthy, so waiting that long wrote off a drive
+         * over what is usually a transient stall.
+         */
+        const val DOCUMENT_SEARCH_TIMEOUT = 30.seconds
+        const val CACHED_HISTORY_TIMEOUT = 8.seconds
         /**
          * The drive holds files, photos and videos, and TDLib 1.8.66 has no filter covering all
          * three: `searchMessagesFilterPhotoAndVideo` excludes documents and
