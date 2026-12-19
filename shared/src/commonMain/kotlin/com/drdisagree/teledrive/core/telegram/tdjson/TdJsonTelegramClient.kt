@@ -274,8 +274,9 @@ class TdJsonTelegramClient(
                 // The request answers with the state object itself. A wait-for-parameters answer
                 // means the handshake is exactly where this probe started, so re-applying it would
                 // only repeat the log line without moving anything.
-                if (state.typeName() != "authorizationStateWaitTdlibParameters") {
-                    applyAuthorizationState(state)
+                val stateObject = state as? TdJson.Obj ?: return@repeat
+                if (stateObject.typeName() != "authorizationStateWaitTdlibParameters") {
+                    applyAuthorizationState(stateObject)
                 }
             }
         }
@@ -1215,10 +1216,13 @@ class TdJsonTelegramClient(
      * Creates a private broadcast channel.
      *
      * `is_channel` must be true: a drive is a channel, and a plain supergroup is rejected later by
-     * every ownership check. `location` stays absent - Telegram validates it and answers
-     * `ADDRESS_INVALID` for the placeholder coordinates. The description carries the marker the
-     * other platforms of this app look for, which is what makes a drive created on Android appear
-     * here and the other way round.
+     * every ownership check. The description carries the marker the other platforms of this app
+     * look for, which is what makes a drive created on Android appear here and the other way round.
+     *
+     * A channel creation carries a chat location, and Telegram validates it: a zero coordinate or
+     * an empty address (which is what a null / absent `location` turns into) is answered with
+     * `ADDRESS_INVALID`. A real city pair and a non-empty address are accepted, and the address is
+     * never shown as the drive's name - the title is.
      */
     override suspend fun createStorageChannel(label: String): StorageChannel {
         awaitAuthorized()
@@ -1229,7 +1233,20 @@ class TdJsonTelegramClient(
                 .bool("is_forum", false)
                 .bool("is_channel", true)
                 .str("description", STORAGE_MARKER)
-                .raw("location", TdJson.Null)
+                .obj(
+                    "location",
+                    tdObject("chatLocation") { chat ->
+                        chat.obj(
+                            "location",
+                            tdObject("location") { point ->
+                                point.raw("latitude", TdJson.Num("55.7558"))
+                                point.raw("longitude", TdJson.Num("37.6173"))
+                                point.num("horizontal_accuracy", 0)
+                            },
+                        )
+                        chat.str("address", "Moscow")
+                    },
+                )
                 .int("message_auto_delete_time", 0)
                 .bool("for_import", false),
             timeout = 90.seconds,
