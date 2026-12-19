@@ -523,6 +523,17 @@ class IosAppFacade(
      * already-authorized account.
      */
     fun start() {
+        // Earlier builds kept thumbnails in NSCachesDirectory, which the system may empty at any
+        // time. Copy what is still there into the persistent directory once, so an update keeps
+        // the previews it already had.
+        if (fileExists(directories.legacyThumbnails)) {
+            scope.launch {
+                runCatching {
+                    makeDirectory(directories.thumbnails)
+                    copyFilesIfMissing(directories.legacyThumbnails, directories.thumbnails)
+                }.onFailure { SafeLog.w(TAG, "could not move the old thumbnail cache", it) }
+            }
+        }
         // A staging container left by a previous process is never needed again: an upload cannot
         // survive a relaunch, so this is the one place they can be cleared for free.
         settings.takeStagingLeftovers().forEach { path ->
@@ -3588,7 +3599,11 @@ class IosAppFacade(
                 }
             }
             val result = runCatching { client.fetchThumbnail(chatId, messageId) }
-            val encoded = result.getOrNull()?.takeIf { it.isNotEmpty() }?.base64Encode()
+            val fetched = result.getOrNull()?.takeIf { it.isNotEmpty() }
+            // Kept, so the next screen that asks for this row answers from disk instead of
+            // waiting on TDLib again - and keeps answering after a relaunch.
+            if (fetched != null && remoteFileId != null) storeThumbnail(remoteFileId, fetched)
+            val encoded = fetched?.base64Encode()
             val message = result.exceptionOrNull()?.let { it.message ?: it::class.simpleName }
             deliver { onResult(encoded, message) }
         }

@@ -1941,14 +1941,22 @@ class TdJsonTelegramClient(
     }
 
     private suspend fun resolveFileId(remoteFileId: String): Int? {
-        val response = engine.send(
-            TdRequestBuilder("getRemoteFile")
-                .str("remote_file_id", remoteFileId)
-                .obj("file_type", tdObject("fileTypeDocument")),
-            allowError = true,
-        )
-        if (response.typeName() == "error") return null
-        return response.intOrNull("id")
+        // `getRemoteFile` wants the type the file is expected to have and refuses an identifier
+        // that belongs to a different content type. A drive mixes both: an image uploaded from
+        // here goes out as messagePhoto while a sealed file goes out as messageDocument, and a
+        // lookup that only tried fileTypeDocument answered "Unknown remote file" for every
+        // picture. The identifier itself is unique, so the other types are worth one attempt each.
+        for (fileType in REMOTE_FILE_TYPES) {
+            val response = engine.send(
+                TdRequestBuilder("getRemoteFile")
+                    .str("remote_file_id", remoteFileId)
+                    .obj("file_type", tdObject(fileType)),
+                allowError = true,
+            )
+            if (response.typeName() == "error") continue
+            response.intOrNull("id")?.let { return it }
+        }
+        return null
     }
 
     override suspend fun getFileInfo(fileId: Int): TelegramFileInfo =
@@ -2441,6 +2449,19 @@ class TdJsonTelegramClient(
 
     private companion object {
         const val TAG = "TdJsonTelegramClient"
+
+        /**
+         * Content types tried by [resolveFileId], in the order the app's own uploads produce them:
+         * documents first (every sealed and non-media file), then media.
+         */
+        val REMOTE_FILE_TYPES = listOf(
+            "fileTypeDocument",
+            "fileTypePhoto",
+            "fileTypeVideo",
+            "fileTypeAnimation",
+            "fileTypeVoiceNote",
+            "fileTypeAudio"
+        )
 
         /** TDLib answers with this when the database on disk was written under another key. */
         const val WRONG_DATABASE_KEY_CODE = 401

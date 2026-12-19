@@ -1,5 +1,6 @@
 import SwiftUI
 import Shared
+import AVFoundation
 
 /// The files this device has actually downloaded and kept.
 ///
@@ -105,10 +106,7 @@ struct SavedFilesView: View {
             previewPath = file.localPath
         } label: {
             HStack(spacing: 10) {
-                Image(systemName: icon(for: file.fileName))
-                    .font(.title3)
-                    .foregroundStyle(.secondary)
-                    .frame(width: 28)
+                SavedFileThumbnail(file: file)
                 VStack(alignment: .leading, spacing: 2) {
                     Text(file.fileName).lineLimit(1)
                     Text("\(formatBytes(file.sizeBytes)) · \(formatTime(file.completedAtSeconds))")
@@ -140,8 +138,39 @@ struct SavedFilesView: View {
         }
     }
 
-    private func icon(for name: String) -> String {
-        let lower = name.lowercased()
+}
+
+/// The little picture beside a saved file: the image itself (or a frame of a video), read from
+/// the copy on disk. The glyph is only the fallback for files that have no picture - a PDF
+/// still shows a page icon, because asking the system to decode one for a row would cost more
+/// than the row is worth.
+private struct SavedFileThumbnail: View {
+    let file: SavedFile
+    @State private var thumbnail: UIImage?
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 6)
+                .fill(Color.secondary.opacity(0.12))
+            if let thumbnail {
+                Image(uiImage: thumbnail)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Image(systemName: glyph)
+                    .font(.title3)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .frame(width: 40, height: 40)
+        .clipShape(RoundedRectangle(cornerRadius: 6))
+        .task(id: file.localPath) {
+            thumbnail = await makeThumbnail()
+        }
+    }
+
+    private var glyph: String {
+        let lower = file.fileName.lowercased()
         if lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") || lower.hasSuffix(".png") ||
             lower.hasSuffix(".heic") || lower.hasSuffix(".gif") || lower.hasSuffix(".webp") {
             return "photo"
@@ -150,7 +179,32 @@ struct SavedFilesView: View {
             return "video"
         }
         if lower.hasSuffix(".pdf") { return "doc.richtext" }
-        if lower.hasSuffix(".zip") || lower.hasSuffix(".7z") || lower.hasSuffix(".rar") { return "archivebox" }
+        if lower.hasSuffix(".zip") || lower.hasSuffix(".7z") || lower.hasSuffix(".rar") {
+            return "archivebox"
+        }
         return "doc"
+    }
+
+    /// Decodes the picture at the size the row shows it, so a 5 MB photo is not held at full
+    /// resolution for the life of the list. Videos get the frame at the start of the clip.
+    private func makeThumbnail() async -> UIImage? {
+        let lower = file.fileName.lowercased()
+        let isImage = lower.hasSuffix(".jpg") || lower.hasSuffix(".jpeg") || lower.hasSuffix(".png") ||
+            lower.hasSuffix(".heic") || lower.hasSuffix(".gif") || lower.hasSuffix(".webp")
+        let isVideo = lower.hasSuffix(".mov") || lower.hasSuffix(".mp4") || lower.hasSuffix(".m4v")
+        guard isImage || isVideo else { return nil }
+        let url = URL(fileURLWithPath: file.localPath)
+        guard FileManager.default.fileExists(atPath: file.localPath) else { return nil }
+        if isImage {
+            return await Task.detached(priority: .utility) {
+                guard let image = UIImage(contentsOfFile: file.localPath) else { return nil }
+                return image.preparingThumbnail(of: CGSize(width: 120, height: 120))
+            }.value
+        }
+        let asset = AVURLAsset(url: url)
+        let generator = AVAssetImageGenerator(asset: asset)
+        generator.appliesPreferredTrackTransform = true
+        generator.maximumSize = CGSize(width: 120, height: 120)
+        return try? await generator.image(at: .zero).image
     }
 }

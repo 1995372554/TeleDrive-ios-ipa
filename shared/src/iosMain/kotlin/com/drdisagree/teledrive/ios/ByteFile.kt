@@ -2,14 +2,20 @@ package com.drdisagree.teledrive.ios
 
 import kotlinx.cinterop.ExperimentalForeignApi
 import kotlinx.cinterop.addressOf
+import kotlinx.cinterop.pointed
+import kotlinx.cinterop.toKString
 import kotlinx.cinterop.usePinned
 import platform.Foundation.NSFileManager
+import platform.posix.DT_DIR
+import platform.posix.closedir
 import platform.posix.fclose
 import platform.posix.fopen
 import platform.posix.fread
 import platform.posix.fseek
 import platform.posix.ftell
 import platform.posix.fwrite
+import platform.posix.opendir
+import platform.posix.readdir
 import platform.posix.remove
 import platform.posix.rename
 import platform.posix.rewind
@@ -80,6 +86,32 @@ internal fun writeBytes(path: String, bytes: ByteArray) {
 @OptIn(ExperimentalForeignApi::class)
 internal fun removeFile(path: String) {
     remove(path)
+}
+
+/**
+ * Copies the plain files of [from] into [to], skipping anything [to] already has.
+ *
+ * Used once on launch to move the thumbnails an earlier build left in NSCachesDirectory into the
+ * persistent directory. Subdirectories are skipped on purpose: only the flat file layout this app
+ * writes is migrated, and an unknown directory is not something to copy blindly.
+ */
+@OptIn(ExperimentalForeignApi::class)
+internal fun copyFilesIfMissing(from: String, to: String) {
+    val directory = opendir(from) ?: return
+    try {
+        while (true) {
+            val item = readdir(directory) ?: break
+            val name = item.pointed.d_name.toKString()
+            if (name == "." || name == "..") continue
+            if (item.pointed.d_type.toInt() == DT_DIR) continue
+            val target = "$to/$name"
+            if (fileExists(target)) continue
+            val bytes = readBytes("$from/$name") ?: continue
+            runCatching { writeBytes(target, bytes) }
+        }
+    } finally {
+        closedir(directory)
+    }
 }
 
 /**

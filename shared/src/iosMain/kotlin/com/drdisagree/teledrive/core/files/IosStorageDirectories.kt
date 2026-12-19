@@ -29,7 +29,20 @@ class IosStorageDirectories(
     val databases: String = join(root, "databases")
     val tdlibDatabase: String = join(root, "tdlib-db")
     val tdlibFiles: String = join(root, "tdlib-files")
-    val thumbnails: String = join(caches, "thumbnails")
+
+    /**
+     * Thumbnails this app made itself.
+     *
+     * Under `root` rather than `caches`: the gallery and the file list read these on every screen,
+     * and "the picture shows once, then the cache is gone after a relaunch" is exactly what a
+     * directory the system can empty at will looks like. They are tens of kilobytes each, so
+     * keeping them out of the reclaimable cache costs little.
+     */
+    val thumbnails: String = join(root, "thumbnails")
+
+    /** Where earlier builds kept them; copied into [thumbnails] once on launch. */
+    val legacyThumbnails: String = join(caches, "thumbnails")
+
     val debugLogs: String = join(root, "logs")
     val datastore: String = join(root, "datastore")
 

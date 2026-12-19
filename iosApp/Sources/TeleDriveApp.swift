@@ -55,7 +55,15 @@ final class AppModel: ObservableObject {
     /// The facade reports the cursor through its own result callback, but the view cannot hold a
     /// completion handler across a rebuild, so the value is mirrored here.
     @Published var nextFromByChat: [Int64: Int64] = [:]
-    @Published var lastError: String?
+    /// The alert text. English engine messages are translated on the way in (see `ErrorText`), so
+    /// every view can keep assigning whatever the engine reported.
+    @Published var lastError: String? {
+        didSet {
+            guard let message = lastError else { return }
+            let translated = ErrorText.chinese(message)
+            if translated != message { lastError = translated }
+        }
+    }
 
     /// Bumped whenever a preview becomes available for a file that is already on screen.
     ///
@@ -610,10 +618,22 @@ final class AppModel: ObservableObject {
     }
 
     /// Asks the facade, which answers from its own stored copy or from Telegram.
+    ///
+    /// A failure is retried once after a short pause: the first ask can lose a race with the
+    /// connection coming up after a launch, and the tile has no other reason to ask again.
     private func requestThumbnail(for file: FileSnapshot, done: @escaping (Data?) -> Void) {
-        facade?.loadThumbnail(chatId: file.chatId, messageId: file.messageId) { encoded, _ in
+        facade?.loadThumbnail(chatId: file.chatId, messageId: file.messageId) { [weak self] encoded, _ in
             guard let encoded, let data = Data(base64Encoded: encoded), !data.isEmpty else {
-                done(nil)
+                Task {
+                    try? await Task.sleep(nanoseconds: 700_000_000)
+                    self?.facade?.loadThumbnail(chatId: file.chatId, messageId: file.messageId) { second, _ in
+                        if let second, let data = Data(base64Encoded: second), !data.isEmpty {
+                            done(data)
+                        } else {
+                            done(nil)
+                        }
+                    }
+                }
                 return
             }
             done(data)

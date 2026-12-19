@@ -267,3 +267,83 @@ extension Data {
         return array
     }
 }
+
+/// Turns the English messages that reach the alert into Chinese.
+///
+/// The messages come from TDLib and the shared Kotlin layer, which do not know the UI language;
+/// until the engine is localised itself the translation lives at the one place every alert reads
+/// its text from (`AppModel.lastError`). A message that already holds Chinese is left alone, so
+/// the wording written in the views is not re-translated. Anything unrecognised keeps the original
+/// in brackets after a Chinese sentence: a screenshot of the alert then still says what failed.
+enum ErrorText {
+    private struct Rule {
+        let needle: String
+        let message: String
+    }
+
+    private static let phraseRules: [Rule] = [
+        Rule(needle: "unknown remote file",
+             message: "这个文件在 Telegram 上找不到了，可能已被删除，或者还没同步到这台设备。"),
+        Rule(needle: "already downloading", message: "这个文件正在下载中，等它完成就好。"),
+        Rule(needle: "timed out", message: "等待 Telegram 响应超时，请检查网络或代理后重试。"),
+        Rule(needle: "proxy was not registered", message: "代理还没准备好，请稍后重试。"),
+        Rule(needle: "telegram did not return the new drive", message: "Telegram 没有返回新建的驱动器，请重试。"),
+        Rule(needle: "could not download", message: "这个文件下载失败，请稍后重试。"),
+        Rule(needle: "upload produced no document", message: "上传完成，但 Telegram 没有返回文件，请重试。"),
+        Rule(needle: "message has no document", message: "这条消息里没有文件。"),
+        Rule(needle: "replacement upload failed", message: "替换上传失败，请稍后重试。"),
+        Rule(needle: "sendmessage returned no message", message: "发送失败，请稍后重试。"),
+        Rule(needle: "sendmessage returned no document", message: "发送完成，但 Telegram 没有返回文件，请重试。"),
+        Rule(needle: "download finished without a path", message: "下载结束了，但没有拿到文件，请重试。"),
+        Rule(needle: "the download produced no file", message: "下载没有产生文件，请重试。"),
+        Rule(needle: "chat list yet", message: "Telegram 还没有把聊天列表同步过来，请稍等一会儿再试。"),
+        Rule(needle: "did not reach the phone number step", message: "没有进入手机号步骤，请检查 API ID 和 API Hash 是否正确。"),
+        Rule(needle: "cannot be unwrapped", message: "这台设备解不开该密钥（它属于另一台设备），请先用密钥备份恢复。"),
+        Rule(needle: "offline", message: "网络不可用，请检查网络连接后重试。"),
+        Rule(needle: "could not connect to the server", message: "无法连接到服务器，请检查网络或代理后重试。"),
+        Rule(needle: "connection refused", message: "连接被拒绝，请检查网络或代理后重试。"),
+        Rule(needle: "unable to connect", message: "无法连接到 Telegram，请检查网络或代理后重试。"),
+        Rule(needle: "network connection was lost", message: "网络连接中断，请重试。"),
+        Rule(needle: "cancelled", message: "操作已取消。"),
+        Rule(needle: "no such upload", message: "这个上传任务已经不存在了。"),
+        Rule(needle: "the key backup is larger than this device will read",
+             message: "密钥备份文件比这台设备能读取的大小还大。"),
+    ]
+
+    /// TDLib error codes that reach the alert verbatim.
+    private static let codeRules: [Rule] = [
+        Rule(needle: "PHONE_CODE_INVALID", message: "验证码不正确。"),
+        Rule(needle: "PHONE_CODE_EXPIRED", message: "验证码已过期，请重新发送。"),
+        Rule(needle: "PHONE_NUMBER_INVALID", message: "手机号格式不正确。"),
+        Rule(needle: "PASSWORD_HASH_INVALID", message: "密码不正确。"),
+        Rule(needle: "API_ID_INVALID", message: "API ID 或 API Hash 不正确。"),
+        Rule(needle: "API_ID_PUBLISHED_FLOOD", message: "这个 API ID 已被公开使用，请换一个应用自己的。"),
+        Rule(needle: "AUTH_KEY_UNREGISTERED", message: "登录状态已失效，请重新登录。"),
+        Rule(needle: "CHAT_NOT_FOUND", message: "找不到这个频道，驱动器可能已被删除。"),
+        Rule(needle: "CHANNEL_PRIVATE", message: "这个频道是私有的，当前账号无法访问。"),
+        Rule(needle: "USER_DEACTIVATED", message: "这个 Telegram 账号已被封禁或停用。"),
+        Rule(needle: "FILE_ID_INVALID", message: "文件标识无效，请刷新列表后再试。"),
+        Rule(needle: "FLOOD_WAIT", message: "操作太频繁，请稍等一会儿再试。"),
+        Rule(needle: "CHAT_WRITE_FORBIDDEN", message: "当前账号在这个频道里没有写入权限。"),
+        Rule(needle: "MESSAGE_DELETE_FORBIDDEN", message: "当前账号没有删除这条消息的权限。"),
+    ]
+
+    /// Chinese text is already what the user should see.
+    static func chinese(_ raw: String) -> String {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { return "操作失败，请稍后重试。" }
+        if text.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) {
+            return text
+        }
+
+        let lowered = text.lowercased()
+        if let hit = phraseRules.first(where: { lowered.contains($0.needle) }) {
+            return hit.message
+        }
+        let upper = text.uppercased()
+        if let hit = codeRules.first(where: { upper.contains($0.needle) }) {
+            return hit.message
+        }
+        return "操作失败，请稍后重试。（\(text)）"
+    }
+}
