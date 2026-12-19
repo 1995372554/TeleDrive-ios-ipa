@@ -206,8 +206,8 @@ struct EncryptionSettingsView: View {
                 }
             )) {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("预加载相邻文件")
-                    Text("查看照片或视频时，顺带取下一张。关闭后只有正在看的那一个会下载。")
+                    Text("预加载相邻图片")
+                    Text("看图时，顺带取当前图片左右各一张。关闭后只有正在看的那一张会下载。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }

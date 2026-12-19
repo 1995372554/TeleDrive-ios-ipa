@@ -168,8 +168,6 @@ private struct GalleryTile: View {
                     Image(uiImage: thumbnail)
                         .resizable()
                         .scaledToFill()
-                        .frame(height: 104)
-                        .clipped()
                 } else {
                     Image(systemName: mimeSymbol(file.mimeType))
                         .font(.title3)
@@ -211,7 +209,10 @@ private struct GalleryTile: View {
                     .padding(4)
                 }
             }
-            .frame(height: 104)
+            // Square, whatever the picture's own shape: a grid of mixed aspect ratios reads as a
+            // ragged wall. The fill crop keeps the centre, and the full-ratio original is what the
+            // viewer shows once the tile is tapped.
+            .aspectRatio(1, contentMode: .fit)
             .clipped()
             .contentShape(Rectangle())
         }

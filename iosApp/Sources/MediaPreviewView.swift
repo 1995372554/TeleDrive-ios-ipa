@@ -45,11 +45,7 @@ struct MediaPreviewView: View {
                         PreviewPage(
                             file: file,
                             isActive: offset == index,
-                            // The page beside the one on screen is warmed up only when the user
-                            // allowed it. Off means a swipe shows the download hint and nothing is
-                            // fetched until that page becomes the one being looked at.
-                            shouldLoad: offset == index
-                                || (model.prefetchNeighbors && abs(offset - index) == 1)
+                            onZoom: { warmNeighbors() }
                         )
                             .tag(offset)
                     }
@@ -66,6 +62,28 @@ struct MediaPreviewView: View {
                     FileDetailView(file: current, thumbnail: nil)
                 }
             }
+        }
+        .onAppear { warmNeighbors() }
+        .onChange(of: index) { _ in warmNeighbors() }
+    }
+
+    /// Fetches the picture either side of the one on screen.
+    ///
+    /// The pages of a paged TabView are built lazily, so the neighbour's own task starts only when
+    /// the swipe reaches that page - which is why the first open fetched nothing and a swipe only
+    /// fetched the pages beside the new one. Warming here, on open and on every change of page,
+    /// makes the two neighbours arrive before they are looked at. Exactly one on each side: the
+    /// rest of the list is not what comes next, and fetching a whole row is traffic nobody asked
+    /// for. Videos are left out: warming one would download the whole file for a page the user may
+    /// never open. Turning the switch off leaves only the page on screen.
+    private func warmNeighbors() {
+        guard model.prefetchNeighbors else { return }
+        for offset in [-1, 1] {
+            let position = index + offset
+            guard files.indices.contains(position) else { continue }
+            let neighbour = files[position]
+            guard !neighbour.mimeType.lowercased().hasPrefix("video/") else { continue }
+            model.warmPreview(neighbour)
         }
     }
 
@@ -108,8 +126,9 @@ struct MediaPreviewView: View {
 private struct PreviewPage: View {
     let file: FileSnapshot
     let isActive: Bool
-    /// True for the page on screen, and for its neighbours while prefetching is on.
-    let shouldLoad: Bool
+    /// Called when a pinch starts: the viewer warms the neighbours again, so zooming keeps the
+    /// "fetch what is beside the picture" promise of the setting.
+    let onZoom: () -> Void
 
     @EnvironmentObject private var model: AppModel
     @State private var image: UIImage?
@@ -121,19 +140,18 @@ private struct PreviewPage: View {
         file.mimeType.lowercased().hasPrefix("video/")
     }
 
-    /// Changes when the page starts or stops being one this view should load.
+    /// Changes when the page starts or stops being the one on screen.
     ///
-    /// The task is keyed on this rather than the file id so turning prefetch on or off while the
-    /// viewer is open takes effect on the next swipe instead of only after a relaunch.
+    /// The task is keyed on this rather than the file id so swiping to a page starts its load.
     private var loadKey: String {
-        "\(file.messageId)/\(shouldLoad)"
+        "\(file.messageId)/\(isActive)"
     }
 
     var body: some View {
         ZStack {
             Color.black
             if let image {
-                ZoomableImage(image: image)
+                ZoomableImage(image: image, onZoom: onZoom)
             } else if let player {
                 VideoPlayer(player: player)
             } else if let note {
@@ -151,9 +169,10 @@ private struct PreviewPage: View {
             }
         }
         .task(id: loadKey) {
-            // A neighbour that is not warmed keeps its spinner rather than fetching: the setting is
-            // about traffic, so "not loaded" has to stay not loaded until this page is on screen.
-            guard shouldLoad else { return }
+            // Only the page on screen fetches for itself; its neighbours are started by
+            // MediaPreviewView.warmNeighbors, because a paged TabView does not build a neighbour's
+            // page until the swipe reaches it.
+            guard isActive else { return }
             await resolve()
         }
         .onChange(of: isActive) { active in
@@ -174,6 +193,9 @@ private struct PreviewPage: View {
     /// downloading it, not by showing an error.
     private func resolve() async {
         for _ in 0..<150 {
+            // A swipe cancels this task; without the check the loop would spin through its
+            // remaining rounds, because the swallowed sleep error returns at once.
+            if Task.isCancelled { return }
             let outcome: (String?, String?) = await withCheckedContinuation { continuation in
                 model.prepareView(file) { path, message in
                     continuation.resume(returning: (path, message))
@@ -215,9 +237,12 @@ private struct PreviewPage: View {
 /// A picture that can be pinched and double-tapped, sized to the screen.
 private struct ZoomableImage: View {
     let image: UIImage
+    /// Called once when a pinch begins, and on a double tap.
+    var onZoom: () -> Void = {}
 
     @State private var zoom: CGFloat = 1
     @State private var settled: CGFloat = 1
+    @State private var pinching = false
 
     var body: some View {
         GeometryReader { proxy in
@@ -228,10 +253,20 @@ private struct ZoomableImage: View {
                 .scaleEffect(zoom)
                 .gesture(
                     MagnificationGesture()
-                        .onChanged { value in zoom = max(1, settled * value) }
-                        .onEnded { _ in settled = zoom }
+                        .onChanged { value in
+                            if !pinching {
+                                pinching = true
+                                onZoom()
+                            }
+                            zoom = max(1, settled * value)
+                        }
+                        .onEnded { _ in
+                            pinching = false
+                            settled = zoom
+                        }
                 )
                 .onTapGesture(count: 2) {
+                    onZoom()
                     withAnimation(.easeOut(duration: 0.2)) {
                         zoom = zoom > 1 ? 1 : 2.2
                         settled = zoom

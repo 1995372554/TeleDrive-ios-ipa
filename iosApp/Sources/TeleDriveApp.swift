@@ -1192,7 +1192,12 @@ final class AppModel: ObservableObject {
             messageId: file.messageId,
             onResult: { [weak self] path, message in
                 if let message {
-                    self?.lastError = message
+                    // A transfer already running for the same file is not a failure: the second
+                    // request came from another page or from a warm-up, and the one in flight is
+                    // the right one.
+                    if message != "already downloading" {
+                        self?.lastError = message
+                    }
                 } else if let path {
                     self?.lastError = nil
                     self?.lastSavedPath = path
@@ -1249,6 +1254,25 @@ final class AppModel: ObservableObject {
         facade.prepareView(remoteFileId: file.remoteFileId, onResult: { path, message in
             done(path, message)
         })
+    }
+
+    /// Fetches a picture the viewer may be about to show, without opening it.
+    ///
+    /// `prepareView` answers with a path when this device already has the bytes; an empty answer
+    /// means it does not, and the download starts. The facade refuses a second transfer for a file
+    /// already in flight, so calling this again from a later event is harmless.
+    func warmPreview(_ file: FileSnapshot) {
+        if isDownloading(file) { return }
+        prepareView(file) { [weak self] path, message in
+            guard path == nil, message == nil, let self else { return }
+            if self.isDownloading(file) { return }
+            self.download(file)
+        }
+    }
+
+    /// Whether a transfer for this file is running, so a warm-up does not start a second one.
+    private func isDownloading(_ file: FileSnapshot) -> Bool {
+        downloads.contains { $0.remoteFileId == file.remoteFileId && $0.isDownloading }
     }
 
     /// Surfaces a failure from a screen that has no row of its own to mark.

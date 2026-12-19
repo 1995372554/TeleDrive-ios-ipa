@@ -1602,7 +1602,9 @@ private struct FileTile: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                .frame(height: 96)
+                // The same square the gallery uses: the thumbnail is cropped to the centre of
+                // the picture and the original ratio is kept for the viewer.
+                .aspectRatio(1, contentMode: .fit)
                 .clipped()
                 HStack(spacing: 3) {
                     if file.encrypted {
