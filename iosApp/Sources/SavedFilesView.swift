@@ -205,6 +205,8 @@ private struct SavedFileThumbnail: View {
         let generator = AVAssetImageGenerator(asset: asset)
         generator.appliesPreferredTrackTransform = true
         generator.maximumSize = CGSize(width: 120, height: 120)
-        return try? await generator.image(at: .zero).image
+        let moment = CMTime(seconds: 0.1, preferredTimescale: 600)
+        guard let frame = try? await generator.image(at: moment).image else { return nil }
+        return UIImage(cgImage: frame)
     }
 }
