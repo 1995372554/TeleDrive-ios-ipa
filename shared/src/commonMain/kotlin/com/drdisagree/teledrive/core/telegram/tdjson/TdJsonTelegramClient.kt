@@ -2518,8 +2518,8 @@ class TdJsonTelegramClient(
          * in a second or two when the link is healthy, so waiting that long wrote off a drive
          * over what is usually a transient stall.
          */
-        const val DOCUMENT_SEARCH_TIMEOUT = 30.seconds
-        const val CACHED_HISTORY_TIMEOUT = 8.seconds
+        val DOCUMENT_SEARCH_TIMEOUT = 30.seconds
+        val CACHED_HISTORY_TIMEOUT = 8.seconds
         /**
          * The drive holds files, photos and videos, and TDLib 1.8.66 has no filter covering all
          * three: `searchMessagesFilterPhotoAndVideo` excludes documents and
