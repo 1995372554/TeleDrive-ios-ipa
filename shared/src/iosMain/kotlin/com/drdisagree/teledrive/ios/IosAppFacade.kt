@@ -31,6 +31,7 @@ import com.drdisagree.teledrive.data.remote.telegram.PortableManifestCodec
 import com.drdisagree.teledrive.data.remote.telegram.RemoteFileManifest
 import com.drdisagree.teledrive.data.remote.telegram.RemoteFolderState
 import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
 import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -176,6 +177,19 @@ class IosAppFacade(
 
         /** Stamped into the caption of the folder index message; same value as the JVM build. */
         const val FOLDER_INDEX_MARKER: String = "#teledrive-folders"
+
+        /**
+         * How much a speed test pulls through a route.
+         *
+         * A route is judged by what a real Telegram file moves through it, so the test samples a
+         * few seconds of a drive file that is not already on this device. Small files finish
+         * before the sample does and would only measure the round trip again; very large ones
+         * would waste the user's data, so the sample stops on its own and cancels the download.
+         */
+        const val SPEED_TEST_MIN_BYTES: Long = 300_000L
+        const val SPEED_TEST_MAX_BYTES: Long = 30_000_000L
+        const val SPEED_TEST_CONNECT_MILLIS: Long = 20_000L
+        const val SPEED_TEST_SAMPLE_MILLIS: Long = 4_000L
     }
 
     private val secureRandom: SecureRandomSource = Arc4RandomSource
@@ -1547,6 +1561,16 @@ class IosAppFacade(
     @kotlin.concurrent.Volatile
     private var proxyTests: Map<String, ProxyTestOutcome> = emptyMap()
 
+    /**
+     * Last measured download rate per route id, in bytes per second.
+     *
+     * Kept beside the ping result rather than inside it: the ping never moves the connection,
+     * while the rate is measured by dialling the route for a few seconds. Both are cleared when
+     * the route is edited or deleted, because neither was taken through the new address.
+     */
+    @kotlin.concurrent.Volatile
+    private var proxySpeeds: Map<String, Long> = emptyMap()
+
     private var proxyIdCounter: Int = 0
 
     /** Every saved route, with this session's test result attached. */
@@ -1556,6 +1580,7 @@ class IosAppFacade(
         val profiles = settings.proxyProfiles()
         val activeId = settings.activeProxyId()
         val tests = proxyTests
+        val speeds = proxySpeeds
         return profiles.map { profile ->
             val outcome = tests[profile.id]
             ProxyProfileSnapshot(
@@ -1571,6 +1596,7 @@ class IosAppFacade(
                 latencyMillis = outcome?.latencyMillis ?: 0L,
                 error = outcome?.error,
                 tested = outcome != null,
+                bytesPerSecond = speeds[profile.id] ?: 0L,
             )
         }
     }
@@ -1634,6 +1660,7 @@ class IosAppFacade(
             settings.setProxyProfiles(next)
             // A changed route invalidates the old measurement: it was taken through different bytes.
             proxyTests = proxyTests - profile.id
+            proxySpeeds = proxySpeeds - profile.id
             val failure = if (settings.activeProxyId() == profile.id) applyProxyAndReport() else null
             deliver { onResult(failure) }
         }
@@ -1644,6 +1671,7 @@ class IosAppFacade(
         scope.launch {
             settings.setProxyProfiles(settings.proxyProfiles().filterNot { it.id == id })
             proxyTests = proxyTests - id
+            proxySpeeds = proxySpeeds - id
             val wasActive = settings.activeProxyId() == id
             if (wasActive) settings.setActiveProxyId("")
             val failure = if (wasActive) applyProxyAndReport() else null
@@ -1676,24 +1704,94 @@ class IosAppFacade(
     }
 
     /**
-     * Pings one route and records how long it took, or why it failed.
+     * Tests one route: the ping first, then what a download actually moves through it.
      *
-     * The test does not switch the active route: measuring a candidate and dialling through it are
-     * separate decisions, and a test that silently reconnected would drop whatever was uploading.
-     * The error goes back as the callback's string, which is also what the row shows.
+     * The ping does not switch the active route - measuring a candidate and dialling through it
+     * are separate decisions, and a test that silently reconnected would drop whatever was
+     * uploading. The rate cannot be had that way: TDLib only carries data over the one route it
+     * dials, so the rate test briefly switches to the candidate and switches back in a `finally`.
+     * When it cannot run (no file to sample, no connection within the wait) the ping result is
+     * still recorded and the row simply shows a latency.
      */
     fun testProxyProfile(id: String, onResult: (String?) -> Unit) {
         scope.launch {
             val profile = settings.proxyProfiles().firstOrNull { it.id == id }
             val proxy = profile?.toProxy()
-            if (proxy == null) {
+            if (profile == null || proxy == null) {
                 deliver { onResult("这个代理还没填完整。") }
                 return@launch
             }
             val outcome = client.measureProxy(proxy)
             proxyTests = proxyTests + (id to outcome)
-            deliver { onResult(outcome.error) }
+            if (!outcome.isSuccess) {
+                deliver { onResult(outcome.error) }
+                return@launch
+            }
+            measureSpeedThrough(profile)?.let { speed ->
+                proxySpeeds = proxySpeeds + (id to speed)
+            }
+            deliver { onResult(null) }
         }
+    }
+
+    /**
+     * Samples a real drive file through [profile] and returns its rate in bytes per second.
+     *
+     * The route is switched for the duration of the sample and the previously active route is
+     * restored in a `finally`, so an early return or a failed download never leaves the user on a
+     * route they did not pick. The sample stops at [SPEED_TEST_SAMPLE_MILLIS]; the file is chosen
+     * among files this device has not downloaded yet, because a cached file would report a rate
+     * that says nothing about the route.
+     */
+    private suspend fun measureSpeedThrough(profile: ProxyProfilePayload): Long? {
+        val candidates = _files.value.values.flatten()
+            .filter { it.remoteFileId.isNotBlank() && it.sizeBytes > 0L && it.remoteFileId !in _downloads.value }
+        val file = candidates
+            .filter { it.sizeBytes in SPEED_TEST_MIN_BYTES..SPEED_TEST_MAX_BYTES }
+            .maxByOrNull { it.sizeBytes }
+            ?: candidates.maxByOrNull { it.sizeBytes }
+            ?: return null
+        val previous = settings.activeProxyId()
+        var speed: Long? = null
+        try {
+            settings.setActiveProxyId(profile.id)
+            if (applyProxyAndReport() != null) return null
+            val ready = withTimeoutOrNull(SPEED_TEST_CONNECT_MILLIS) {
+                client.connectionState.first { it == TelegramConnectionState.READY }
+            }
+            if (ready != null) {
+                val started = TimeSource.Monotonic.markNow()
+                var bytes = 0L
+                try {
+                    withTimeoutOrNull(SPEED_TEST_SAMPLE_MILLIS) {
+                        client.downloadDocument(file.remoteFileId).collect { event ->
+                            when (event) {
+                                is TelegramDownloadEvent.Progress -> bytes = maxOf(bytes, event.transferredBytes)
+                                is TelegramDownloadEvent.Completed -> bytes = maxOf(bytes, event.sizeBytes)
+                            }
+                        }
+                    }
+                } catch (cancelled: kotlinx.coroutines.CancellationException) {
+                    throw cancelled
+                } catch (failure: Exception) {
+                    SafeLog.w(TAG, "the speed test download failed", failure)
+                }
+                val elapsed = started.elapsedNow().inWholeMilliseconds
+                if (bytes > 0L && elapsed > 0L) speed = bytes * 1000L / elapsed
+                // The sample normally ends by timing out; tell TDLib to stop pulling bytes too.
+                runCatching { client.cancelDownload(file.remoteFileId) }
+            }
+        } catch (cancelled: kotlinx.coroutines.CancellationException) {
+            throw cancelled
+        } catch (failure: Exception) {
+            SafeLog.w(TAG, "the speed test could not run", failure)
+        } finally {
+            runCatching {
+                settings.setActiveProxyId(previous)
+                applyProxyAndReport()
+            }.onFailure { SafeLog.w(TAG, "could not restore the active proxy after a speed test", it) }
+        }
+        return speed
     }
 
     /** Ids only need to be unique on this device; the random tail keeps two quick adds apart. */
@@ -4486,6 +4584,8 @@ data class ProxyProfileSnapshot(
     val latencyMillis: Long = 0,
     val error: String? = null,
     val tested: Boolean = false,
+    /** Download rate the last speed test drew through this route, in bytes per second. */
+    val bytesPerSecond: Long = 0,
 )
 
 data class DownloadSnapshot(

@@ -116,6 +116,15 @@ struct ProxySettingsView: View {
                 Spacer()
                 if busyId == profile.id || testingId == profile.id {
                     ProgressView()
+                } else {
+                    // A visible way to test: the swipe action alone is easy to miss, and the
+                    // numbers the card shows only appear once a test has run.
+                    Button("测速") {
+                        test(profile)
+                    }
+                    .buttonStyle(.borderless)
+                    .font(.caption)
+                    .disabled(busyId != nil || testingId != nil)
                 }
             }
         }
@@ -160,19 +169,23 @@ struct ProxySettingsView: View {
                 .disabled(busyId != nil)
             }
         } footer: {
-            Text("测试只测量连通性和延迟，不会切换当前使用的代理；切换才会立刻重连一次，正在传输的文件会中断。")
+            Text("测试先 ping 一次量延迟，再临时切到这条线路下载几秒真实文件测速率，测完自动切回原线路；测试期间正在传输的文件会短暂中断。切换代理会立刻重连一次。")
         }
     }
 
     @ViewBuilder
     private func resultLine(_ profile: ProxyProfileSnapshot) -> some View {
-        if let error = profile.error {
+        if testingId == profile.id {
+            Text("测速中…")
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+        } else if let error = profile.error {
             Text(error)
                 .font(.caption2)
                 .foregroundStyle(.orange)
                 .lineLimit(2)
         } else if profile.tested && profile.latencyMillis > 0 {
-            Text("延迟 \(profile.latencyMillis) ms")
+            Text(speedLine(profile))
                 .font(.caption2)
                 .foregroundStyle(.green)
         } else if profile.tested {
@@ -180,6 +193,14 @@ struct ProxySettingsView: View {
                 .font(.caption2)
                 .foregroundStyle(.secondary)
         }
+    }
+
+    private func speedLine(_ profile: ProxyProfileSnapshot) -> String {
+        var text = "延迟 \(profile.latencyMillis) ms"
+        if profile.bytesPerSecond > 0 {
+            text += " · 下载 \(ByteCountFormatter.string(fromByteCount: profile.bytesPerSecond, countStyle: .file))/s"
+        }
+        return text
     }
 
     private func endpoint(_ profile: ProxyProfileSnapshot) -> String {

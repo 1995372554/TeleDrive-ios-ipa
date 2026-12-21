@@ -86,3 +86,29 @@
   - 新增 `AuthSnapshot.isUninitialized`（`IosAppFacade.kt`）；
   - `AppModel` 新增 `hasSavedAccount`（Keychain 里存有 api_id/api_hash 即为 true，登录成功写 Keychain、`forgetSavedAccount()` 时清掉）；
   - `RootView` 在「未初始化 + 有已存账号」时显示启动页 `StartingDiagnosticView`，文案为「正在恢复会话…」；只有 TDLib 明确给出 `WAITING_FOR_PHONE_NUMBER`（且没有已存账号）才进登录表单。
+
+
+## 10. 主页连接状态与「最近」缩略图条
+
+- 主页深色档案卡新增编辑用的**频道连接状态**行：圆点 + 文案（如「已连接到 Telegram」「正在连接…」「等待网络」），颜色随状态变化（已连接绿色、其余琥珀色），数据来自 `ConnectionSnapshot`（`main.connection.connected` / `label`）。
+- 主页新增**「最近」缩略图条**：跨所有驱动器汇总最新的图片和视频（最多 12 个），横向滚动、方形圆角缩略图 + 文件名，点开进入该驱动器文件列表；右上角「图库」跳到图库页。启动后对每个驱动器各加载第一页（命中本机缓存时立即显示，否则后台刷新）。
+- 新增 `RecentEntry` / `RecentTile`（`DrivesView.swift`），缩略图复用 `model.thumbnail(for:)` 的持久化缓存与加密锁标记。
+
+## 11. 媒体预览页：相邻缩略图条 + 信息面板
+
+- 预览页底部新增**相邻文件缩略图条**（`filmstrip`）：同一驱动器内前后相邻的图片/视频，当前项高亮，点一下跳过去；每格用 `FilmTile` 按需取缩略图。
+- 新增**信息面板**（`PreviewInfoSheet`，从信息按钮弹出）：显示原图宽高、所在目录、存放方式（明文 / 加密加封条）、本机下载路径等；提供**保存原图、分享、重命名、移入回收站**等操作，所有操作都作用于当前文件。重命名会改掉驱动器里这条记录的名字。
+- 新增 `PreviewInfoSheet` 中 `sizeText` / `storageText` / `directoryText` / `localPath` 等计算属性，素材尺寸与路径都从当前 `FileSnapshot` / 下载记录里取真实值，不编造。
+
+## 12. 代理测速：延迟 + 下载速率
+
+- 代理卡片新增**下载速率**：每行先显示「延迟 x ms」，测出速率后追加「· 下载 y MB/s」（`ProxyProfileSnapshot.bytesPerSecond`）。设置首页「当前代理」副标题同样附带速率。文件大小统一用 `ByteCountFormatter` 的 `.file` 风格。
+- 每行新增一个显式的**「测速」按钮**（之前只有左滑才能测试），测速时该行显示「测速中…」和进度指示。
+- 测速流程（`IosAppFacade.testProxyProfile` + `measureSpeedThrough`）：
+  1. 先用 `client.measureProxy`（TDLib `pingProxy`）测延迟，延迟失败则停在错误上。
+  2. 再**临时切换到该代理**（`settings.setActiveProxyId` + `applyProxyAndReport`），等 `connectionState == READY`（最多 20 秒）。
+  3. 从已加载的文件里挑一个本机还没下载过的真实文件（优先 300 KB–30 MB 中最大的），用 `client.downloadDocument` 采样最多 4 秒，按 `bytes / elapsed` 算出速率，随后 `cancelDownload` 停止拉取。
+  4. `finally` 里把 `activeProxyId` 恢复为原来的代理并重连。
+- 结果保存在会话内 `proxySpeeds`，编辑或删除代理会清掉对应的旧测速结果（延迟也一样）。
+- 页面底部说明同步改为：测速会临时切到该线路下载几秒真实文件、测完自动切回；测试期间正在传输的文件会短暂中断。
+- 若当前没有可采样的文件、连接在等待时间内未就绪、或下载失败，则只保留延迟结果，不显示速率（不编造数字）。

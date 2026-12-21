@@ -66,7 +66,11 @@ struct SettingsHubView: View {
     private var proxySubtitle: String {
         if let profile = activeProfile {
             if profile.latencyMillis > 0 {
-                return "当前：\(profile.label) · \(profile.latencyMillis) ms"
+                var text = "当前：\(profile.label) · \(profile.latencyMillis) ms"
+                if profile.bytesPerSecond > 0 {
+                    text += " · \(ByteCountFormatter.string(fromByteCount: profile.bytesPerSecond, countStyle: .file))/s"
+                }
+                return text
             }
             return "当前：\(profile.label)"
         }
