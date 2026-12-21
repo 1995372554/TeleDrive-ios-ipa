@@ -79,3 +79,10 @@
 - 首页（驱动器）重写：品牌栏、大标题 + 说明、「全部文件」深色档案卡（总文件数 + 密钥备份圆环）、驱动器卡片（频道封面 / 当前标记 / 长按重命名与删除）、虚线边框的「连接新的驱动器」、本机快捷卡（上传任务 / 已下载）。
 - 新增「设置」首页 `SettingsHubView.swift`：Telegram 账户卡、安全与加密（上传前加封条开关、密钥备份）、网络（代理入口 + 滑动预取开关）、存储与回收（已下载、上传任务），下方各细节页继续以 sheet 打开。
 - 「文件」和「图库」标签直接展示第一个驱动器（`model.drives.first`）的对应页面，没有驱动器时给出空状态说明。
+
+## 9. 会话恢复（本轮修复）
+
+- 修复「每次重进都先看到登录页、像被退出登录」：冷启动瞬间 TDLib 还没回报授权状态，授权快照是 `UNINITIALIZED`，而 Swift 侧把 `UNINITIALIZED` 与 `WAITING_FOR_PHONE_NUMBER` 都当作 `needsCredentials`，于是先渲染了登录表单，几秒后才被真实状态顶掉。
+  - 新增 `AuthSnapshot.isUninitialized`（`IosAppFacade.kt`）；
+  - `AppModel` 新增 `hasSavedAccount`（Keychain 里存有 api_id/api_hash 即为 true，登录成功写 Keychain、`forgetSavedAccount()` 时清掉）；
+  - `RootView` 在「未初始化 + 有已存账号」时显示启动页 `StartingDiagnosticView`，文案为「正在恢复会话…」；只有 TDLib 明确给出 `WAITING_FOR_PHONE_NUMBER`（且没有已存账号）才进登录表单。

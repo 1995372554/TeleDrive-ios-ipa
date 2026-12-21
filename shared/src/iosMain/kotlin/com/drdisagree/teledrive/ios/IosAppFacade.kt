@@ -4079,7 +4079,27 @@ data class AuthSnapshot(
     }
 }
 
-enum class ConnectionSnapshot { WAITING_FOR_NETWORK, CONNECTING, UPDATING, READY }
+enum class ConnectionSnapshot {
+    WAITING_FOR_NETWORK, CONNECTING, UPDATING, READY;
+
+    /**
+     * The one line the home screen's ledger card puts next to the dot.
+     *
+     * Spelled here rather than in Swift: a Kotlin enum crosses into Swift as a class with static
+     * members, not as a Swift enum, so the shell could only switch over its `name` string - and
+     * that string is the identifier, not something to show a user.
+     */
+    val label: String
+        get() = when (this) {
+            WAITING_FOR_NETWORK -> "等待网络"
+            CONNECTING -> "正在连接"
+            UPDATING -> "同步中"
+            READY -> "已连接频道"
+        }
+
+    /** True while TDLib can carry a request; the card draws the dot green for this one. */
+    val connected: Boolean get() = this == READY
+}
 
 enum class DownloadState { QUEUED, DOWNLOADING, COMPLETED, FAILED, CANCELLED, PAUSED }
 

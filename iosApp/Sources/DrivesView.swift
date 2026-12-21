@@ -29,6 +29,7 @@ struct DrivesView: View {
                 TDTitle(text: "驱动器", lede: ledeText)
                 ledgerCard
                 driveSection
+                recentSection
                 quickSection
                 Text("版本 " + Bundle.main.versionString)
                     .font(.system(size: 11))
@@ -100,6 +101,13 @@ struct DrivesView: View {
             model.reloadUploadHistory()
             model.reloadSettings()
         }
+        .task(id: model.drives.map { $0.chatId }) {
+            // The recent strip reads whatever page each drive has cached on this device; asking
+            // for the first page serves the cache at once and refreshes it in the background.
+            for drive in model.drives {
+                model.loadFiles(chatId: drive.chatId, fromMessageId: 0)
+            }
+        }
     }
 
     private var deleteTitle: String {
@@ -170,6 +178,18 @@ struct DrivesView: View {
                 Text("分布在 \(model.drives.count) 个驱动器里")
                     .font(.system(size: 12))
                     .foregroundStyle(TD.onInkMuted)
+                HStack(spacing: 5) {
+                    Circle()
+                        .fill(model.connection?.connected == true
+                              ? Color(hex: 0x7BE0A5)
+                              : Color(hex: 0xFFD166))
+                        .frame(width: 6, height: 6)
+                    Text(model.connection?.label ?? "连接状态未知")
+                        .font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(TD.onInkMuted)
+                }
+                .padding(.top, 2)
+                .accessibilityElement(children: .combine)
             }
             Spacer(minLength: 6)
             ZStack {
@@ -308,6 +328,45 @@ struct DrivesView: View {
         }
     }
 
+    /// Newest pictures and videos across every drive, the row the mock calls 「最近」.
+    private var recentEntries: [RecentEntry] {
+        var rows: [RecentEntry] = []
+        for drive in model.drives {
+            for file in model.files(for: drive.chatId)
+            where file.trashedAt == nil && file.wantsThumbnail {
+                rows.append(RecentEntry(drive: drive, file: file))
+            }
+        }
+        rows.sort { $0.file.dateSeconds > $1.file.dateSeconds }
+        return Array(rows.prefix(12))
+    }
+
+    private var recentSection: some View {
+        let entries = recentEntries
+        return VStack(alignment: .leading, spacing: 10) {
+            TDSectionHeader(title: "最近", actionTitle: "图库", action: onOpenGallery)
+            if entries.isEmpty {
+                Text("上传的图片和视频会按时间出现在这里。")
+                    .font(.system(size: 13))
+                    .foregroundStyle(TD.muted)
+            } else {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack(alignment: .top, spacing: 10) {
+                        ForEach(entries) { entry in
+                            NavigationLink {
+                                FilesView(drive: entry.drive)
+                            } label: {
+                                RecentTile(file: entry.file)
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+        }
+    }
+
     private func quickTile(icon: String, title: String, detail: String, action: @escaping () -> Void) -> some View {
         Button(action: action) {
             VStack(alignment: .leading, spacing: 12) {
@@ -329,6 +388,67 @@ struct DrivesView: View {
             .shadow(color: TD.cardShadow, radius: 10, x: 0, y: 4)
         }
         .buttonStyle(.plain)
+    }
+}
+
+/// One entry of the home screen's recent strip: a file plus the drive it came from.
+private struct RecentEntry: Identifiable {
+    let drive: DriveSnapshot
+    let file: FileSnapshot
+
+    /// Message ids are unique inside a channel; pairing with the chat keeps the key stable.
+    var id: String { "\(drive.chatId)-\(file.messageId)" }
+}
+
+/// A square recent thumbnail with the file name underneath.
+private struct RecentTile: View {
+    let file: FileSnapshot
+
+    @EnvironmentObject private var model: AppModel
+    @State private var thumbnail: UIImage?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            ZStack {
+                RoundedRectangle(cornerRadius: 14, style: .continuous)
+                    .fill(Color.secondary.opacity(0.12))
+                if let thumbnail {
+                    Image(uiImage: thumbnail)
+                        .resizable()
+                        .scaledToFill()
+                } else {
+                    Image(systemName: file.mimeType.lowercased().hasPrefix("video/")
+                          ? "play.rectangle"
+                          : "photo")
+                        .font(.system(size: 18))
+                        .foregroundStyle(TD.muted)
+                }
+            }
+            .frame(width: 88, height: 88)
+            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+            .overlay(alignment: .topTrailing) {
+                if file.locked {
+                    Image(systemName: "lock.fill")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(.white)
+                        .padding(4)
+                        .background(Color.orange.opacity(0.9), in: RoundedRectangle(cornerRadius: 5))
+                        .padding(5)
+                }
+            }
+            Text(file.fileName)
+                .font(.system(size: 11))
+                .foregroundStyle(TD.muted)
+                .lineLimit(1)
+                .frame(width: 88, alignment: .leading)
+        }
+        .task(id: "\(file.messageId)|\(model.previewRevision)") {
+            guard thumbnail == nil, file.wantsThumbnail else { return }
+            model.thumbnail(for: file) { data in
+                guard let data, let image = UIImage(data: data) else { return }
+                thumbnail = image
+            }
+        }
     }
 }
 
