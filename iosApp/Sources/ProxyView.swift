@@ -99,36 +99,43 @@ struct ProxySettingsView: View {
     }
 
     private func row(_ profile: ProxyProfileSnapshot) -> some View {
-        Button {
-            activate(profile)
-        } label: {
-            HStack(spacing: 12) {
-                Image(systemName: profile.active ? "largecircle.fill.circle" : "circle")
-                    .foregroundStyle(profile.active ? Color.accentColor : Color.secondary)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(profile.label)
-                        .foregroundStyle(.primary)
-                    Text(endpoint(profile))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    resultLine(profile)
-                }
-                Spacer()
-                if busyId == profile.id || testingId == profile.id {
-                    ProgressView()
-                } else {
-                    // A visible way to test: the swipe action alone is easy to miss, and the
-                    // numbers the card shows only appear once a test has run.
-                    Button("测速") {
-                        test(profile)
+        HStack(spacing: 12) {
+            // The row body is its own button and the test button sits beside it, not inside it:
+            // a Button nested in another Button's label does not get its own tap.
+            Button {
+                activate(profile)
+            } label: {
+                HStack(spacing: 12) {
+                    Image(systemName: profile.active ? "largecircle.fill.circle" : "circle")
+                        .foregroundStyle(profile.active ? Color.accentColor : Color.secondary)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text(profile.label)
+                            .foregroundStyle(.primary)
+                        Text(endpoint(profile))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        resultLine(profile)
                     }
-                    .buttonStyle(.borderless)
-                    .font(.caption)
-                    .disabled(busyId != nil || testingId != nil)
+                    Spacer()
                 }
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .disabled(busyId != nil || testingId != nil)
+
+            if busyId == profile.id || testingId == profile.id {
+                ProgressView()
+            } else {
+                // A visible way to test: the swipe action alone is easy to miss, and the
+                // numbers the row shows only appear once a test has run.
+                Button("测速") {
+                    test(profile)
+                }
+                .buttonStyle(.borderless)
+                .font(.caption)
+                .disabled(busyId != nil || testingId != nil)
             }
         }
-        .disabled(busyId != nil || testingId != nil)
         .swipeActions(edge: .trailing, allowsFullSwipe: false) {
             Button(role: .destructive) {
                 delete(profile)
