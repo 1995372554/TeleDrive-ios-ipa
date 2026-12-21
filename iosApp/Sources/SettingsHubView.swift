@@ -1,0 +1,287 @@
+import SwiftUI
+import Shared
+
+/// The settings tab. Everything that changes how this device behaves with the network, with
+/// the keys, and with the files it keeps lives on one screen; the deeper screens open as
+/// sheets from the rows below.
+struct SettingsHubView: View {
+    @EnvironmentObject private var model: AppModel
+
+    @State private var showingEncryption = false
+    @State private var showingProxy = false
+    @State private var showingSaved = false
+    @State private var showingUploads = false
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 22) {
+                TDTitle(text: "设置", lede: "加密、代理和存储，都只由这台手机决定。")
+                accountCard
+                encryptionSection
+                networkSection
+                storageSection
+                footer
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 6)
+            .padding(.bottom, 28)
+        }
+        .background(TD.bg.ignoresSafeArea())
+        .navigationBarHidden(true)
+        .sheet(isPresented: $showingEncryption) {
+            EncryptionSettingsView()
+        }
+        .sheet(isPresented: $showingProxy) {
+            ProxySettingsView()
+        }
+        .sheet(isPresented: $showingSaved) {
+            SavedFilesView()
+        }
+        .sheet(isPresented: $showingUploads) {
+            UploadsView()
+        }
+        .task {
+            model.reloadSettings()
+            model.reloadProxy()
+            model.reloadProxyProfiles()
+            model.reloadSaved()
+            model.reloadUploadHistory()
+        }
+    }
+
+    // MARK: - Derived values
+
+    private var activeProfile: ProxyProfileSnapshot? {
+        model.proxies.first { $0.active }
+    }
+
+    private var keyBackedUp: Bool { model.settings?.keyBackupCreated ?? false }
+
+    private var backupSubtitle: String {
+        keyBackedUp
+            ? "已有备份；口令保护的备份放在频道里。"
+            : "还没有备份。没有它，封条文件以后谁也打不开。"
+    }
+
+    private var proxySubtitle: String {
+        if let profile = activeProfile {
+            if profile.latencyMillis > 0 {
+                return "当前：\(profile.label) · \(profile.latencyMillis) ms"
+            }
+            return "当前：\(profile.label)"
+        }
+        return "直连 Telegram，没有使用代理"
+    }
+
+    private var savedTotalBytes: Int64 {
+        model.savedFiles.reduce(0) { $0 + $1.sizeBytes }
+    }
+
+    // MARK: - Cards
+
+    private var accountCard: some View {
+        HStack(spacing: 12) {
+            ZStack {
+                Circle().fill(TD.primary).frame(width: 46, height: 46)
+                Text("T")
+                    .font(.system(size: 19, weight: .bold))
+                    .foregroundStyle(.white)
+            }
+            VStack(alignment: .leading, spacing: 3) {
+                Text("Telegram 账户")
+                    .font(.system(size: 16, weight: .semibold))
+                    .foregroundStyle(TD.text)
+                Text("\(model.drives.count) 个驱动器 · 文件都在你自己的频道里")
+                    .font(.system(size: 12))
+                    .foregroundStyle(TD.muted)
+            }
+            Spacer(minLength: 6)
+            TDPill(text: "已登录", tint: TD.success)
+        }
+        .tdCard(padding: 14)
+    }
+
+    private var encryptionSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            TDSectionHeader(title: "安全与加密")
+            VStack(spacing: 0) {
+                HStack(spacing: 12) {
+                    TDIconBadge(systemName: "lock.fill", tint: TD.accent)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("上传前加封条")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(TD.text)
+                        Text("本机加密成 TDE1 容器，导出仍是原文件。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(TD.muted)
+                    }
+                    Spacer(minLength: 8)
+                    Toggle("", isOn: Binding(
+                        get: { model.settings?.encryptFiles ?? false },
+                        set: { on in
+                            model.setEncryptFiles(on) { message in
+                                if let message { model.lastError = message }
+                            }
+                        }
+                    ))
+                    .labelsHidden()
+                    .tint(TD.primary)
+                }
+                .padding(.vertical, 11)
+
+                Divider().overlay(TD.line.opacity(0.6))
+
+                Button {
+                    showingEncryption = true
+                } label: {
+                    SettingsRow(
+                        icon: "key.fill",
+                        tint: TD.warning,
+                        title: "密钥备份",
+                        subtitle: backupSubtitle,
+                        value: keyBackedUp ? "已创建" : "未创建",
+                        showsChevron: true
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+            .tdCard(padding: 14)
+        }
+    }
+
+    private var networkSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            TDSectionHeader(title: "网络")
+            VStack(spacing: 0) {
+                Button {
+                    showingProxy = true
+                } label: {
+                    SettingsRow(
+                        icon: "wifi",
+                        tint: TD.primary,
+                        title: "代理",
+                        subtitle: proxySubtitle,
+                        value: "\(model.proxies.count) 个",
+                        showsChevron: true
+                    )
+                }
+                .buttonStyle(.plain)
+
+                Divider().overlay(TD.line.opacity(0.6))
+
+                HStack(spacing: 12) {
+                    TDIconBadge(systemName: "photo.on.rectangle.angled", tint: TD.primary)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("滑动时预取相邻照片")
+                            .font(.system(size: 15, weight: .medium))
+                            .foregroundStyle(TD.text)
+                        Text("只缓存前后各两张，打开时不预热。")
+                            .font(.system(size: 12))
+                            .foregroundStyle(TD.muted)
+                    }
+                    Spacer(minLength: 8)
+                    Toggle("", isOn: Binding(
+                        get: { model.settings?.prefetchNeighbors ?? true },
+                        set: { on in
+                            model.setPrefetchNeighbors(on) { message in
+                                if let message { model.lastError = message }
+                            }
+                        }
+                    ))
+                    .labelsHidden()
+                    .tint(TD.primary)
+                }
+                .padding(.vertical, 11)
+            }
+            .tdCard(padding: 14)
+        }
+    }
+
+    private var storageSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            TDSectionHeader(title: "存储与回收")
+            VStack(spacing: 0) {
+                Button {
+                    showingSaved = true
+                } label: {
+                    SettingsRow(
+                        icon: "arrow.down.circle.fill",
+                        tint: TD.primary,
+                        title: "已下载到本机",
+                        subtitle: "下载后自动解开封条，保存原文件。",
+                        value: formatBytes(savedTotalBytes),
+                        showsChevron: true
+                    )
+                }
+                .buttonStyle(.plain)
+
+                Divider().overlay(TD.line.opacity(0.6))
+
+                Button {
+                    showingUploads = true
+                } label: {
+                    SettingsRow(
+                        icon: "arrow.up.circle.fill",
+                        tint: TD.primary,
+                        title: "上传任务",
+                        subtitle: "这一台设备最近发出的上传。",
+                        value: "\(model.uploads.count) 条",
+                        showsChevron: true
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+            .tdCard(padding: 14)
+        }
+    }
+
+    private var footer: some View {
+        Text("TeleDrive " + Bundle.main.versionString)
+            .font(.system(size: 11))
+            .foregroundStyle(TD.muted.opacity(0.8))
+            .frame(maxWidth: .infinity, alignment: .center)
+            .padding(.top, 2)
+    }
+}
+
+/// One labelled row inside a settings card. The trailing value and chevron are optional so the
+/// same view serves toggle rows, navigation rows and plain information rows.
+private struct SettingsRow: View {
+    let icon: String
+    let tint: Color
+    let title: String
+    var subtitle: String? = nil
+    var value: String? = nil
+    var showsChevron: Bool = false
+
+    var body: some View {
+        HStack(spacing: 12) {
+            TDIconBadge(systemName: icon, tint: tint)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(title)
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(TD.text)
+                if let subtitle, !subtitle.isEmpty {
+                    Text(subtitle)
+                        .font(.system(size: 12))
+                        .foregroundStyle(TD.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .multilineTextAlignment(.leading)
+                }
+            }
+            Spacer(minLength: 8)
+            if let value, !value.isEmpty {
+                Text(value)
+                    .font(.system(size: 13))
+                    .foregroundStyle(TD.muted)
+            }
+            if showsChevron {
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(TD.muted.opacity(0.5))
+            }
+        }
+        .padding(.vertical, 11)
+        .contentShape(Rectangle())
+    }
+}

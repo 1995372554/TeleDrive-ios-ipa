@@ -5,8 +5,12 @@ struct RootView: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        NavigationStack {
-            content
+        if let auth = model.auth, auth.isReady {
+            MainTabsView()
+        } else {
+            NavigationStack {
+                content
+            }
         }
     }
 
