@@ -58,9 +58,7 @@ struct MediaPreviewView: View {
         .statusBarHidden()
         .sheet(isPresented: $showingInfo) {
             if let current {
-                NavigationStack {
-                    FileDetailView(file: current, thumbnail: nil)
-                }
+                PreviewInfoSheet(file: current)
             }
         }
         .onAppear { warmNeighbors() }
@@ -117,8 +115,33 @@ struct MediaPreviewView: View {
             .padding(.vertical, 10)
             .background(.black.opacity(0.35))
             Spacer()
+            if files.count > 1 {
+                filmstrip
+            }
         }
         .foregroundStyle(.white)
+    }
+
+    /// The strip of neighbours the mock calls 「相邻照片」: two either side of the one on screen.
+    ///
+    /// Tapping a square jumps straight to that page, so the pictures already fetched for the swipe
+    /// are the ones that appear.
+    private var filmstrip: some View {
+        let start = max(0, index - 2)
+        let end = min(files.count, index + 3)
+        return HStack(spacing: 8) {
+            ForEach(start..<end, id: \.self) { position in
+                Button {
+                    withAnimation(.easeOut(duration: 0.18)) {
+                        index = position
+                    }
+                } label: {
+                    FilmTile(file: files[position], current: position == index)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+        .padding(.bottom, 6)
     }
 }
 
@@ -272,6 +295,176 @@ private struct ZoomableImage: View {
                         settled = zoom
                     }
                 }
+        }
+    }
+}
+
+/// One square of the filmstrip: the thumbnail when Telegram gave us one, a glyph otherwise.
+private struct FilmTile: View {
+    let file: FileSnapshot
+    let current: Bool
+
+    @EnvironmentObject private var model: AppModel
+    @State private var thumbnail: UIImage?
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .fill(Color.white.opacity(0.14))
+            if let thumbnail {
+                Image(uiImage: thumbnail)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Image(systemName: "photo")
+                    .font(.system(size: 13))
+                    .foregroundStyle(.white.opacity(0.6))
+            }
+        }
+        .frame(width: 52, height: 52)
+        .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: 10, style: .continuous)
+                .strokeBorder(current ? Color.white : Color.clear, lineWidth: 2)
+        )
+        .opacity(current ? 1 : 0.72)
+        .task(id: "\(file.messageId)|\(model.previewRevision)") {
+            guard thumbnail == nil, file.wantsThumbnail else { return }
+            model.thumbnail(for: file) { data in
+                if let data, let image = UIImage(data: data) {
+                    thumbnail = image
+                }
+            }
+        }
+    }
+}
+
+/// What the mock's info sheet shows: how the file is stored, where, and what can be done to it.
+///
+/// Read-only facts first, then the actions - the same order the mock drew, and the same reason:
+/// the buttons act on the file the sheet is about, whose name is the title above them.
+private struct PreviewInfoSheet: View {
+    let file: FileSnapshot
+
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var renaming = false
+    @State private var newName = ""
+    @State private var note: String?
+
+    var body: some View {
+        NavigationStack {
+            List {
+                Section {
+                    row("大小", sizeText)
+                    row("存放方式", storageText)
+                    row("所在目录", directoryText)
+                    row("预取", model.prefetchNeighbors ? "仅缓存相邻两张" : "关闭")
+                }
+                Section {
+                    Button {
+                        model.download(file)
+                        note = "已开始保存原图"
+                    } label: {
+                        Label("保存原图", systemImage: "arrow.down.circle")
+                    }
+                    if let localPath {
+                        ShareLink(item: URL(fileURLWithPath: localPath)) {
+                            Label("分享", systemImage: "square.and.arrow.up")
+                        }
+                    } else {
+                        Button {
+                            model.download(file)
+                            note = "下载完成后才能分享，已开始下载"
+                        } label: {
+                            Label("分享", systemImage: "square.and.arrow.up")
+                        }
+                    }
+                    Button {
+                        newName = file.fileName
+                        renaming = true
+                    } label: {
+                        Label("重命名", systemImage: "pencil")
+                    }
+                    Button(role: .destructive) {
+                        model.moveToTrash(chatId: file.chatId, messageIds: [file.messageId]) { message in
+                            if let message { note = message } else { dismiss() }
+                        }
+                    } label: {
+                        Label("移入回收站", systemImage: "trash")
+                    }
+                } footer: {
+                    if let note {
+                        Text(note)
+                    }
+                }
+            }
+            .navigationTitle(file.fileName)
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .alert("重命名", isPresented: $renaming) {
+                TextField("文件名", text: $newName)
+                Button("保存") { commitRename() }
+                Button("取消", role: .cancel) {}
+            } message: {
+                Text("重命名会改掉驱动器里这条记录的名字。")
+            }
+        }
+    }
+
+    private func row(_ label: String, _ value: String) -> some View {
+        HStack(alignment: .top) {
+            Text(label)
+                .foregroundStyle(.secondary)
+                .frame(width: 68, alignment: .leading)
+            Text(value)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        }
+        .font(.subheadline)
+    }
+
+    private var sizeText: String {
+        let formatter = ByteCountFormatter()
+        formatter.countStyle = .file
+        return formatter.string(fromByteCount: file.sizeBytes)
+    }
+
+    private var storageText: String {
+        if file.encrypted {
+            return file.locked ? "TDE1 封条 · 本机缺少密钥" : "TDE1 封条 · AES-GCM"
+        }
+        return "原样存放"
+    }
+
+    private var directoryText: String {
+        let trimmed = file.folderPath.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        guard !trimmed.isEmpty else { return "驱动器根目录" }
+        return trimmed.replacingOccurrences(of: "/", with: " › ")
+    }
+
+    /// Where a readable copy already sits, from this launch's downloads or an earlier one.
+    private var localPath: String? {
+        if let path = file.localPath, !path.isEmpty, FileManager.default.fileExists(atPath: path) {
+            return path
+        }
+        return model.downloads.first {
+            $0.remoteFileId == file.remoteFileId && $0.isCompleted && !$0.localPath.isEmpty
+        }?.localPath
+    }
+
+    private func commitRename() {
+        let name = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty, name != file.fileName else { return }
+        model.renameFile(chatId: file.chatId, messageId: file.messageId, name: name) { message in
+            if let message {
+                note = message
+            } else {
+                dismiss()
+            }
         }
     }
 }
