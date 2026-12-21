@@ -107,6 +107,14 @@ final class AppModel: ObservableObject {
     /// dialled at all" for older screens, while this list is what the proxy screen renders.
     @Published var proxies: [ProxyProfileSnapshot] = []
 
+    /// True when an api_id/api_hash pair is already on this device.
+    ///
+    /// Tells "first run" apart from "a saved session that TDLib has not answered for yet": both
+    /// report an uninitialized authorization state in the first seconds after launch, and showing
+    /// the sign-in form for the second one is exactly what made every relaunch look like a
+    /// sign-out.
+    @Published var hasSavedAccount = false
+
     private var facade: IosAppFacade?
     /// Held so the observer outlives the call that registered it and cannot be deallocated
     /// while Kotlin still holds a reference to it.
@@ -160,6 +168,7 @@ final class AppModel: ObservableObject {
             let storedApiId = Int32(KeychainStore.load(.apiId) ?? "") ?? 0
             let storedApiHash = KeychainStore.load(.apiHash) ?? ""
             let storedPhone = KeychainStore.load(.phone) ?? ""
+            hasSavedAccount = storedApiId != 0 && !storedApiHash.isEmpty
             let facade = IosAppFacade(
                 rootKeyBase64: stored,
                 directories: directories,
@@ -266,6 +275,7 @@ final class AppModel: ObservableObject {
             if parts.count >= 2 {
                 try? KeychainStore.store(String(parts[0]), as: .apiId)
                 try? KeychainStore.store(String(parts[1]), as: .apiHash)
+                hasSavedAccount = true
             }
         }
         if let phone = active.phoneToPersist {
@@ -1364,6 +1374,7 @@ final class AppModel: ObservableObject {
         KeychainStore.delete(.apiHash)
         KeychainStore.delete(.phone)
         KeychainStore.delete(.password)
+        hasSavedAccount = false
     }
 
     /// Whether the viewer may fetch the media beside the one on screen.

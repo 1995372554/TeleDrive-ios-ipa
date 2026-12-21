@@ -4039,6 +4039,13 @@ data class AuthSnapshot(
     // and which therefore need an unreachable default branch at every call site.
     //
     val isReady: Boolean get() = status == AuthStatus.READY
+    /**
+     * Nothing has answered yet: TDLib has not reported its first state, or this install has
+     * never had credentials to start it with. Distinct from WAITING_FOR_PHONE_NUMBER, which is a
+     * real answer from Telegram - the shell must not show the sign-in form for this one while a
+     * saved session is still being restored.
+     */
+    val isUninitialized: Boolean get() = status == AuthStatus.UNINITIALIZED
     val isWaitingForPhoneNumber: Boolean get() = status == AuthStatus.WAITING_FOR_PHONE_NUMBER
     val isWaitingForCode: Boolean get() = status == AuthStatus.WAITING_FOR_CODE
     val isWaitingForQrScan: Boolean get() = status == AuthStatus.WAITING_FOR_QR_SCAN

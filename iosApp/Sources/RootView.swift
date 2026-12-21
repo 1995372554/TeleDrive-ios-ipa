@@ -23,6 +23,11 @@ struct RootView: View {
         if let auth = model.auth {
             if auth.isReady {
                 DrivesView()
+            } else if auth.isUninitialized && model.hasSavedAccount {
+                // TDLib has not reported a state yet and this device already holds an account:
+                // that is a restore in progress, not a sign-out. Showing the sign-in form here
+                // is what made every relaunch open on "登录" until the session came back.
+                StartingDiagnosticView()
             } else if auth.needsCredentials {
                 PhoneEntryView()
             } else if auth.isWaitingForCode {
@@ -105,7 +110,7 @@ private struct StartingDiagnosticView: View {
 
     var body: some View {
         VStack(spacing: 14) {
-            ProgressView("正在启动…")
+            ProgressView(model.hasSavedAccount ? "正在恢复会话…" : "正在启动…")
             Text("版本 " + Bundle.main.versionString)
                 .font(.caption2)
                 .foregroundStyle(.secondary)
