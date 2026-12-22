@@ -2750,6 +2750,8 @@ class IosAppFacade(
             durationSeconds = 0,
             chatId = record.chatId,
             folderPath = record.folderPath,
+            // A retry keeps the file the user picked; the taken-date is not re-derived here.
+            createdAtSeconds = 0,
             onResult = onResult,
         )
     }

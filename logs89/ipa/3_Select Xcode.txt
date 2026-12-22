@@ -1,0 +1,17 @@
+﻿2026-12-19T13:37:20.4418890Z ##[group]Run # macos-26 ships Xcode 26.6 as the default (/Applications/Xcode.app). This selector
+2026-12-19T13:37:20.4419690Z [36;1m# macos-26 ships Xcode 26.6 as the default (/Applications/Xcode.app). This selector[0m
+2026-12-19T13:37:20.4420260Z [36;1m# keeps the build on a 26.x toolchain even if a newer image flips the default.[0m
+2026-12-19T13:37:20.4420880Z [36;1mXCODE_APP=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1)[0m
+2026-12-19T13:37:20.4421290Z [36;1mif [ -z "$XCODE_APP" ]; then[0m
+2026-12-19T13:37:20.4421720Z [36;1m  echo "No Xcode 26 found; falling back to the default" >&2[0m
+2026-12-19T13:37:20.4422110Z [36;1m  XCODE_APP=/Applications/Xcode.app[0m
+2026-12-19T13:37:20.4422390Z [36;1mfi[0m
+2026-12-19T13:37:20.4422610Z [36;1mecho "Using $XCODE_APP"[0m
+2026-12-19T13:37:20.4423080Z [36;1m# TDLib's CMake toolchain needs a full Xcode, not just the command line tools.[0m
+2026-12-19T13:37:20.4423650Z [36;1msudo xcode-select -s "$XCODE_APP/Contents/Developer"[0m
+2026-12-19T13:37:20.4424150Z [36;1mxcodebuild -version[0m
+2026-12-19T13:37:20.4462900Z shell: /bin/bash -e {0}
+2026-12-19T13:37:20.4463200Z ##[endgroup]
+2026-12-19T13:37:20.4896570Z Using /Applications/Xcode_26.6.0.app
+2026-12-19T13:37:21.6589420Z Xcode 26.6
+2026-12-19T13:37:21.6590220Z Build version 17F113

@@ -1,0 +1,147 @@
+﻿2026-12-22T05:42:27.6962090Z ##[group]Run set -o pipefail
+2026-12-22T05:42:27.6962550Z [36;1mset -o pipefail[0m
+2026-12-22T05:42:27.6962760Z [36;1mSTATUS=0[0m
+2026-12-22T05:42:27.6963220Z [36;1m# :shared:desktopTest, not :desktop:test: the tests live in the shared module's[0m
+2026-12-22T05:42:27.6963760Z [36;1m# jvmCommonTest set, so this runs exactly them and skips the desktop module's VLC[0m
+2026-12-22T05:42:27.6964230Z [36;1m# native download and packaging wiring.[0m
+2026-12-22T05:42:27.6964740Z [36;1mbash ./gradlew :shared:desktopTest --tests '*PortableCryptoParityTest*' \[0m
+2026-12-22T05:42:27.6965390Z [36;1m  --stacktrace --console=plain 2>&1 | tee crypto-test.log || STATUS=$?[0m
+2026-12-22T05:42:27.6965850Z [36;1mif [ "$STATUS" != "0" ]; then[0m
+2026-12-22T05:42:27.6966280Z [36;1m  # Same reason as the framework build: the raw log needs admin rights, annotations[0m
+2026-12-22T05:42:27.6966840Z [36;1m  # do not. A parity failure has to name the test that broke.[0m
+2026-12-22T05:42:27.6967400Z [36;1m  grep -E '^e: |FAILED|AssertionError|expected|Caused by:|^PortableCryptoParityTest' crypto-test.log \[0m
+2026-12-22T05:42:27.6968150Z [36;1m    | head -n 40 | while IFS= read -r line; do echo "::error::$line"; done[0m
+2026-12-22T05:42:27.6968670Z [36;1m  exit "$STATUS"[0m
+2026-12-22T05:42:27.6969010Z [36;1mfi[0m
+2026-12-22T05:42:27.8976470Z shell: /bin/bash --noprofile --norc -e -o pipefail {0}
+2026-12-22T05:42:27.8976790Z env:
+2026-12-22T05:42:27.8977240Z   JAVA_HOME: /Users/runner/hostedtoolcache/Java_Temurin-Hotspot_jdk/17.0.21-100000002/arm64/Contents/Home
+2026-12-22T05:42:27.8977930Z   JAVA_HOME_17_ARM64: /Users/runner/hostedtoolcache/Java_Temurin-Hotspot_jdk/17.0.21-100000002/arm64/Contents/Home
+2026-12-22T05:42:27.8978360Z ##[endgroup]
+2026-12-22T05:42:29.1424380Z 
+2026-12-22T05:42:29.1425020Z Welcome to Gradle 9.7.0!
+2026-12-22T05:42:29.1425480Z 
+2026-12-22T05:42:29.1425850Z Here are the highlights of this release:
+2026-12-22T05:42:29.1431030Z  - Isolated Projects graduates to incubating
+2026-12-22T05:42:29.1431630Z  - Broader Configuration Cache compatibility
+2026-12-22T05:42:29.1431950Z  - More source locations in problem reports
+2026-12-22T05:42:29.1432140Z 
+2026-12-22T05:42:29.1432350Z For more details see https://docs.gradle.org/9.7.0/release-notes.html
+2026-12-22T05:42:29.1432650Z 
+2026-12-22T05:42:29.1432800Z Starting a Gradle Daemon (subsequent builds will be faster)
+2026-12-22T05:42:32.1268680Z Calculating task graph as no cached configuration is available for tasks: :shared:desktopTest --tests *PortableCryptoParityTest*
+2026-12-22T05:42:40.9499130Z 
+2026-12-22T05:42:40.9505700Z > Configure project :shared
+2026-12-22T05:42:40.9528270Z w: ⚠️ Native task 'iosX64Test' is disabled
+2026-12-22T05:42:40.9539580Z Task 'iosX64Test' for target 'ios_x64' cannot run on the current host (macos-aarch64).
+2026-12-22T05:42:40.9551220Z Reason: architecture mismatch - target requires X64, current host is ARM64
+2026-12-22T05:42:40.9552120Z Solution: To suppress this warning, add 'kotlin.native.ignoreDisabledTargets=true' to gradle.properties.
+2026-12-22T05:42:40.9552880Z 
+2026-12-22T05:42:40.9553290Z w: ⚠️ CInterop Commonization Disabled
+2026-12-22T05:42:40.9556850Z The project is using Kotlin Multiplatform with hierarchical structure and disabled 'cinterop commonization'
+2026-12-22T05:42:40.9558490Z 
+2026-12-22T05:42:40.9558850Z 'cinterop commonization' can be enabled in your 'gradle.properties'
+2026-12-22T05:42:40.9559460Z kotlin.mpp.enableCInteropCommonization=true
+2026-12-22T05:42:40.9559790Z 
+2026-12-22T05:42:40.9560070Z To hide this message, add to your 'gradle.properties'
+2026-12-22T05:42:40.9560650Z kotlin.mpp.enableCInteropCommonization.nowarn=true 
+2026-12-22T05:42:40.9561050Z 
+2026-12-22T05:42:40.9561280Z The following source sets are affected: 
+2026-12-22T05:42:40.9561710Z [iosMain]
+2026-12-22T05:42:40.9561960Z 
+2026-12-22T05:42:40.9562190Z The following cinterops are affected: 
+2026-12-22T05:42:40.9563070Z [cinterop:compilation/compileKotlinIosArm64/tdjson, cinterop:compilation/compileKotlinIosSimulatorArm64/tdjson, cinterop:compilation/compileKotlinIosX64/tdjson]
+2026-12-22T05:42:40.9564810Z Solution: Please enable 'cinterop commonization' in your 'gradle.properties'
+2026-12-22T05:42:40.9565720Z See: https://kotlinlang.org/docs/mpp-share-on-platforms.html#use-native-libraries-in-the-hierarchical-structure
+2026-12-22T05:42:40.9566310Z 
+2026-12-22T05:42:42.0925970Z e: ❌ KMP Dependencies Resolution Failure
+2026-12-22T05:42:42.0931510Z Source set 'commonMain' couldn't resolve dependencies for all target platforms
+2026-12-22T05:42:42.0934890Z Couldn't resolve dependency 'androidx.paging:paging-common:3.5.1' in 'commonMain' for all target platforms.
+2026-12-22T05:42:42.0949720Z The dependency should target platforms: [android, desktop, iosArm64, iosSimulatorArm64, iosX64]
+2026-12-22T05:42:42.0950380Z Unresolved platforms: [iosX64]
+2026-12-22T05:42:42.0951210Z 
+2026-12-22T05:42:42.0951230Z 
+2026-12-22T05:42:42.0951670Z Couldn't resolve dependency 'androidx.sqlite:sqlite-bundled:2.7.1' in 'commonMain' for all target platforms.
+2026-12-22T05:42:42.0952460Z The dependency should target platforms: [android, desktop, iosArm64, iosSimulatorArm64, iosX64]
+2026-12-22T05:42:42.0952910Z Unresolved platforms: [iosX64]
+2026-12-22T05:42:42.0953210Z 
+2026-12-22T05:42:42.0953230Z 
+2026-12-22T05:42:42.0953420Z Run the build with '--info' for more details.
+2026-12-22T05:42:42.0954450Z Solution: Make sure you are using a dependency that targets all required platforms or move your dependency and relevant code to a more applicable source set: https://kotl.in/57b2-source-set-dependencies
+2026-12-22T05:42:42.0955190Z 
+2026-12-22T05:42:42.0955540Z e: ❌ KMP Dependencies Resolution Failure
+2026-12-22T05:42:42.0956090Z Source set 'iosMain' couldn't resolve dependencies for all target platforms
+2026-12-22T05:42:42.0956760Z Couldn't resolve dependency 'androidx.paging:paging-common:3.5.1' in 'iosMain' for all target platforms.
+2026-12-22T05:42:42.0957340Z The dependency should target platforms: [iosArm64, iosSimulatorArm64, iosX64]
+2026-12-22T05:42:42.0957930Z Unresolved platforms: [iosX64]
+2026-12-22T05:42:42.0958100Z 
+2026-12-22T05:42:42.0958100Z 
+2026-12-22T05:42:42.0958930Z Couldn't resolve dependency 'androidx.sqlite:sqlite-bundled:2.7.1' in 'iosMain' for all target platforms.
+2026-12-22T05:42:42.0959590Z The dependency should target platforms: [iosArm64, iosSimulatorArm64, iosX64]
+2026-12-22T05:42:42.0960060Z Unresolved platforms: [iosX64]
+2026-12-22T05:42:42.0960260Z 
+2026-12-22T05:42:42.0960260Z 
+2026-12-22T05:42:42.0989920Z Run the build with '--info' for more details.
+2026-12-22T05:42:42.0991630Z Solution: Make sure you are using a dependency that targets all required platforms or move your dependency and relevant code to a more applicable source set: https://kotl.in/57b2-source-set-dependencies
+2026-12-22T05:42:42.0992350Z 
+2026-12-22T05:42:53.8508610Z 
+2026-12-22T05:42:53.8511560Z > Task :shared:kmpPartiallyResolvedDependenciesChecker
+2026-12-22T05:42:53.8518000Z 
+2026-12-22T05:42:53.8519250Z > Task :shared:checkKotlinGradlePluginConfigurationErrors
+2026-12-22T05:42:53.8523090Z e: ❌ KMP Dependencies Resolution Failure
+2026-12-22T05:42:53.8528030Z Source set 'commonMain' couldn't resolve dependencies for all target platforms
+2026-12-22T05:42:53.8532100Z Couldn't resolve dependency 'androidx.paging:paging-common:3.5.1' in 'commonMain' for all target platforms.
+2026-12-22T05:42:53.8535370Z The dependency should target platforms: [android, desktop, iosArm64, iosSimulatorArm64, iosX64]
+2026-12-22T05:42:53.8536670Z Unresolved platforms: [iosX64]
+2026-12-22T05:42:53.8537170Z 
+2026-12-22T05:42:53.8537190Z 
+2026-12-22T05:42:53.8538030Z Couldn't resolve dependency 'androidx.sqlite:sqlite-bundled:2.7.1' in 'commonMain' for all target platforms.
+2026-12-22T05:42:53.8539620Z The dependency should target platforms: [android, desktop, iosArm64, iosSimulatorArm64, iosX64]
+2026-12-22T05:42:53.8540890Z Unresolved platforms: [iosX64]
+2026-12-22T05:42:53.8541340Z 
+2026-12-22T05:42:53.8541350Z 
+2026-12-22T05:42:53.8541700Z Run the build with '--info' for more details.
+2026-12-22T05:42:53.8544500Z Solution: Make sure you are using a dependency that targets all required platforms or move your dependency and relevant code to a more applicable source set: https://kotl.in/57b2-source-set-dependencies
+2026-12-22T05:42:53.8546230Z 
+2026-12-22T05:42:53.8546860Z e: ❌ KMP Dependencies Resolution Failure
+2026-12-22T05:42:53.8547890Z Source set 'iosMain' couldn't resolve dependencies for all target platforms
+2026-12-22T05:42:53.8549420Z Couldn't resolve dependency 'androidx.paging:paging-common:3.5.1' in 'iosMain' for all target platforms.
+2026-12-22T05:42:53.8550920Z The dependency should target platforms: [iosArm64, iosSimulatorArm64, iosX64]
+2026-12-22T05:42:53.8552090Z Unresolved platforms: [iosX64]
+2026-12-22T05:42:53.8552520Z 
+2026-12-22T05:42:53.8552530Z 
+2026-12-22T05:42:53.8553310Z Couldn't resolve dependency 'androidx.sqlite:sqlite-bundled:2.7.1' in 'iosMain' for all target platforms.
+2026-12-22T05:42:53.8554770Z The dependency should target platforms: [iosArm64, iosSimulatorArm64, iosX64]
+2026-12-22T05:42:53.8555880Z Unresolved platforms: [iosX64]
+2026-12-22T05:42:53.8556300Z 
+2026-12-22T05:42:53.8556320Z 
+2026-12-22T05:42:53.8556640Z Run the build with '--info' for more details.
+2026-12-22T05:42:53.8558650Z Solution: Make sure you are using a dependency that targets all required platforms or move your dependency and relevant code to a more applicable source set: https://kotl.in/57b2-source-set-dependencies
+2026-12-22T05:42:53.8560260Z 
+2026-12-22T05:43:11.3274940Z 
+2026-12-22T05:43:11.3276920Z > Task :shared:kspKotlinDesktop
+2026-12-22T05:43:11.3278610Z > Task :shared:desktopProcessResources NO-SOURCE
+2026-12-22T05:43:11.3279410Z > Task :shared:processDesktopMainResources SKIPPED
+2026-12-22T05:43:41.2475480Z > Task :shared:compileKotlinDesktop
+2026-12-22T05:43:49.9943380Z w: file:///Users/runner/work/TeleDrive-ios-ipa/TeleDrive-ios-ipa/shared/src/commonMain/kotlin/com/drdisagree/teledrive/core/crypto/AesKeySchedule.kt:43:66 Redundant call of conversion method.
+2026-12-22T05:43:51.4673800Z 
+2026-12-22T05:43:51.4879910Z > Task :shared:compileDesktopMainJava NO-SOURCE
+2026-12-22T05:43:51.4981610Z > Task :shared:desktopMainClasses
+2026-12-22T05:43:51.7537840Z > Task :shared:kspTestKotlinDesktop
+2026-12-22T05:43:51.7641650Z > Task :shared:desktopTestProcessResources NO-SOURCE
+2026-12-22T05:43:51.7673050Z > Task :shared:processDesktopTestResources SKIPPED
+2026-12-22T05:43:51.7673750Z > Task :shared:copyRoomSchemas NO-SOURCE
+2026-12-22T05:43:52.0527800Z > Task :shared:desktopJar
+2026-12-22T05:44:01.2234160Z 
+2026-12-22T05:44:01.2364670Z > Task :shared:compileTestKotlinDesktop
+2026-12-22T05:44:01.2535930Z w: file:///Users/runner/work/TeleDrive-ios-ipa/TeleDrive-ios-ipa/shared/src/desktopTest/kotlin/com/drdisagree/teledrive/data/repository/FakeTelegram.kt:93:52 Redundant creation of Json format. Creating instances for each use can be slow.
+2026-12-22T05:44:01.6041220Z 
+2026-12-22T05:44:01.6148970Z > Task :shared:compileDesktopTestJava NO-SOURCE
+2026-12-22T05:44:01.6252150Z > Task :shared:desktopTestClasses
+2026-12-22T05:44:08.8439830Z > Task :shared:desktopTest
+2026-12-22T05:44:08.9308150Z 
+2026-12-22T05:44:08.9321390Z [Incubating] Problems report is available at: file:///Users/runner/work/TeleDrive-ios-ipa/TeleDrive-ios-ipa/build/reports/problems/problems-report.html
+2026-12-22T05:44:08.9522190Z 
+2026-12-22T05:44:08.9629480Z BUILD SUCCESSFUL in 1m 40s
+2026-12-22T05:44:08.9713830Z 8 actionable tasks: 8 executed
+2026-12-22T05:44:08.9714690Z Configuration cache entry stored.

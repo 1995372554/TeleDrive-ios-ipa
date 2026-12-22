@@ -1,0 +1,74 @@
+﻿2026-12-19T13:37:18.3689510Z ##[group]Run actions/checkout@v4
+2026-12-19T13:37:18.3690570Z with:
+2026-12-19T13:37:18.3691180Z   repository: 1995372554/TeleDrive-ios-ipa
+2026-12-19T13:37:18.3697790Z   token: ***
+2026-12-19T13:37:18.3698490Z   ssh-strict: true
+2026-12-19T13:37:18.3699160Z   ssh-user: git
+2026-12-19T13:37:18.3699860Z   persist-credentials: true
+2026-12-19T13:37:18.3700650Z   clean: true
+2026-12-19T13:37:18.3701300Z   sparse-checkout-cone-mode: true
+2026-12-19T13:37:18.3702120Z   fetch-depth: 1
+2026-12-19T13:37:18.3702850Z   fetch-tags: false
+2026-12-19T13:37:18.3703490Z   show-progress: true
+2026-12-19T13:37:18.3704100Z   lfs: false
+2026-12-19T13:37:18.3704660Z   submodules: false
+2026-12-19T13:37:18.3705390Z   set-safe-directory: true
+2026-12-19T13:37:18.3706180Z   allow-unsafe-pr-checkout: false
+2026-12-19T13:37:18.3707610Z ##[endgroup]
+2026-12-19T13:37:18.7936610Z Syncing repository: 1995372554/TeleDrive-ios-ipa
+2026-12-19T13:37:18.7938730Z ##[group]Getting Git version info
+2026-12-19T13:37:18.7939750Z Working directory is '/Users/runner/work/TeleDrive-ios-ipa/TeleDrive-ios-ipa'
+2026-12-19T13:37:18.7941500Z [command]/opt/homebrew/bin/git version
+2026-12-19T13:37:18.8243600Z git version 2.56.1
+2026-12-19T13:37:18.8265460Z ##[endgroup]
+2026-12-19T13:37:18.8273830Z Copying '/Users/runner/.gitconfig' to '/Users/runner/work/_temp/9eb4f496-b15a-45ab-ba06-083add6187e9/.gitconfig'
+2026-12-19T13:37:18.8284210Z Temporarily overriding HOME='/Users/runner/work/_temp/9eb4f496-b15a-45ab-ba06-083add6187e9' before making global git config changes
+2026-12-19T13:37:18.8286150Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-19T13:37:18.8288060Z [command]/opt/homebrew/bin/git config --global --add safe.directory /Users/runner/work/TeleDrive-ios-ipa/TeleDrive-ios-ipa
+2026-12-19T13:37:18.8408430Z Deleting the contents of '/Users/runner/work/TeleDrive-ios-ipa/TeleDrive-ios-ipa'
+2026-12-19T13:37:18.8410640Z ##[group]Initializing the repository
+2026-12-19T13:37:18.8414310Z [command]/opt/homebrew/bin/git init /Users/runner/work/TeleDrive-ios-ipa/TeleDrive-ios-ipa
+2026-12-19T13:37:18.8616500Z hint: Using 'master' as the name for the initial branch. This default branch name
+2026-12-19T13:37:18.8619560Z hint: will change to "main" in Git 3.0. To configure the initial branch name
+2026-12-19T13:37:18.8621170Z hint: to use in all of your new repositories, which will suppress this warning,
+2026-12-19T13:37:18.8622400Z hint: call:
+2026-12-19T13:37:18.8623080Z hint:
+2026-12-19T13:37:18.8623840Z hint: 	git config --global init.defaultBranch <name>
+2026-12-19T13:37:18.8624800Z hint:
+2026-12-19T13:37:18.8625620Z hint: Names commonly chosen instead of 'master' are 'main', 'trunk' and
+2026-12-19T13:37:18.8627140Z hint: 'development'. The just-created branch can be renamed via this command:
+2026-12-19T13:37:18.8628350Z hint:
+2026-12-19T13:37:18.8628940Z hint: 	git branch -m <name>
+2026-12-19T13:37:18.8629760Z hint:
+2026-12-19T13:37:18.8630630Z hint: Disable this message with "git config set advice.defaultBranchName false"
+2026-12-19T13:37:18.8632330Z Initialized empty Git repository in /Users/runner/work/TeleDrive-ios-ipa/TeleDrive-ios-ipa/.git/
+2026-12-19T13:37:18.8640230Z [command]/opt/homebrew/bin/git remote add origin https://github.com/1995372554/TeleDrive-ios-ipa
+2026-12-19T13:37:18.8750920Z ##[endgroup]
+2026-12-19T13:37:18.8753870Z ##[group]Disabling automatic garbage collection
+2026-12-19T13:37:18.8756400Z [command]/opt/homebrew/bin/git config --local gc.auto 0
+2026-12-19T13:37:18.8822460Z ##[endgroup]
+2026-12-19T13:37:18.8823610Z ##[group]Setting up auth
+2026-12-19T13:37:18.8826000Z [command]/opt/homebrew/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-12-19T13:37:18.8902120Z [command]/opt/homebrew/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-12-19T13:37:19.0550070Z [command]/opt/homebrew/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-12-19T13:37:19.0639890Z [command]/opt/homebrew/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-12-19T13:37:19.1883550Z [command]/opt/homebrew/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-12-19T13:37:19.1961460Z [command]/opt/homebrew/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-12-19T13:37:19.3065840Z [command]/opt/homebrew/bin/git config --local http.https://github.com/.extraheader AUTHORIZATION: basic ***
+2026-12-19T13:37:19.3200420Z ##[endgroup]
+2026-12-19T13:37:19.3203290Z ##[group]Fetching the repository
+2026-12-19T13:37:19.3208360Z [command]/opt/homebrew/bin/git -c protocol.version=2 fetch --no-tags --prune --no-recurse-submodules --depth=1 origin +eac651a0e5d7f751e7f58fba640e0b2f0952d2f2:refs/remotes/origin/main
+2026-12-19T13:37:20.2620200Z From https://github.com/1995372554/TeleDrive-ios-ipa
+2026-12-19T13:37:20.2621340Z  * [new ref]         eac651a0e5d7f751e7f58fba640e0b2f0952d2f2 -> origin/main
+2026-12-19T13:37:20.2623610Z ##[endgroup]
+2026-12-19T13:37:20.2623970Z ##[group]Determining the checkout info
+2026-12-19T13:37:20.2625190Z ##[endgroup]
+2026-12-19T13:37:20.2628890Z [command]/opt/homebrew/bin/git sparse-checkout disable
+2026-12-19T13:37:20.2710250Z [command]/opt/homebrew/bin/git config --local --unset-all extensions.worktreeConfig
+2026-12-19T13:37:20.2825680Z ##[group]Checking out the ref
+2026-12-19T13:37:20.2834080Z [command]/opt/homebrew/bin/git checkout --progress --force -B main refs/remotes/origin/main
+2026-12-19T13:37:20.4070430Z Switched to a new branch 'main'
+2026-12-19T13:37:20.4074590Z branch 'main' set up to track 'origin/main'.
+2026-12-19T13:37:20.4078770Z ##[endgroup]
+2026-12-19T13:37:20.4173060Z [command]/opt/homebrew/bin/git log -1 --format=%H
+2026-12-19T13:37:20.4242240Z eac651a0e5d7f751e7f58fba640e0b2f0952d2f2

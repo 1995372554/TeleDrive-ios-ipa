@@ -1,0 +1,25 @@
+﻿2026-12-22T05:44:09.9731880Z ##[group]Run test -f native/tdjson/lib/libtdjson.a || { echo "libtdjson.a missing"; exit 1; }
+2026-12-22T05:44:09.9732830Z [36;1mtest -f native/tdjson/lib/libtdjson.a || { echo "libtdjson.a missing"; exit 1; }[0m
+2026-12-22T05:44:09.9734020Z [36;1mtest -f native/tdjson/include/td/telegram/td_json_client.h || { echo "headers missing"; exit 1; }[0m
+2026-12-22T05:44:09.9734690Z [36;1mlipo -info native/tdjson/lib/libtdjson.a[0m
+2026-12-22T05:44:09.9735350Z [36;1m[0m
+2026-12-22T05:44:09.9735700Z [36;1m# Prove which TDLib this is. 1.8.0 defines the tdlibParameters object type and[0m
+2026-12-22T05:44:09.9736390Z [36;1m# takes a single nested `parameters` field; 1.8.8 removed the type and made[0m
+2026-12-22T05:44:09.9737010Z [36;1m# the fields flat. The client sends the flat form, so an archive that still[0m
+2026-12-22T05:44:09.9737650Z [36;1m# carries the type can only fail at runtime, on the device, with[0m
+2026-12-22T05:44:09.9738230Z [36;1m# "Parameters aren't specified" and a sign-in screen stuck on Starting.[0m
+2026-12-22T05:44:09.9739410Z [36;1mOLD_HITS=$(strings native/tdjson/lib/libtdjson.a | grep -c 'tdlibParameters' || true)[0m
+2026-12-22T05:44:09.9740100Z [36;1mNEW_HITS=$(strings native/tdjson/lib/libtdjson.a | grep -c 'database_encryption_key' || true)[0m
+2026-12-22T05:44:09.9740850Z [36;1mecho "tdlibParameters=$OLD_HITS database_encryption_key=$NEW_HITS"[0m
+2026-12-22T05:44:09.9741400Z [36;1mif [ "$OLD_HITS" != "0" ] || [ "$NEW_HITS" = "0" ]; then[0m
+2026-12-22T05:44:09.9742010Z [36;1m  echo "archive is the wrong TDLib: expected 1.8.66 (flat fields, key inline)" >&2[0m
+2026-12-22T05:44:09.9742780Z [36;1m  echo "scripts/build-tdlib-ios.sh pins 1.8.66; the cached or built archive is stale" >&2[0m
+2026-12-22T05:44:09.9743370Z [36;1m  exit 1[0m
+2026-12-22T05:44:09.9743640Z [36;1mfi[0m
+2026-12-22T05:44:10.0021020Z shell: /bin/bash -e {0}
+2026-12-22T05:44:10.0021500Z env:
+2026-12-22T05:44:10.0021990Z   JAVA_HOME: /Users/runner/hostedtoolcache/Java_Temurin-Hotspot_jdk/17.0.21-100000002/arm64/Contents/Home
+2026-12-22T05:44:10.0023000Z   JAVA_HOME_17_ARM64: /Users/runner/hostedtoolcache/Java_Temurin-Hotspot_jdk/17.0.21-100000002/arm64/Contents/Home
+2026-12-22T05:44:10.0023830Z ##[endgroup]
+2026-12-22T05:44:13.2616220Z Non-fat file: native/tdjson/lib/libtdjson.a is architecture: arm64
+2026-12-22T05:44:14.3506400Z tdlibParameters=0 database_encryption_key=2

@@ -1,0 +1,35 @@
+﻿2026-12-19T13:37:16.3372670Z Current runner version: '2.338.2'
+2026-12-19T13:37:16.3400950Z ##[group]Runner Image Provisioner
+2026-12-19T13:37:16.3401630Z Hosted Compute Agent
+2026-12-19T13:37:16.3402020Z Version: 20261207.648
+2026-12-19T13:37:16.3402410Z Commit: 28fb6ac5947595b6550f32bd231881ac121b6eb5
+2026-12-19T13:37:16.3403960Z Build Date: 2026-12-07T12:11:09Z
+2026-12-19T13:37:16.3404510Z Worker ID: {7c2b61c9-c574-4f04-803c-6a8adca3d4b0}
+2026-12-19T13:37:16.3404990Z Region: westus
+2026-12-19T13:37:16.3405330Z Cloud: MacCloud
+2026-12-19T13:37:16.3405670Z ##[endgroup]
+2026-12-19T13:37:16.3406720Z ##[group]Operating System
+2026-12-19T13:37:16.3407150Z macOS
+2026-12-19T13:37:16.3407460Z 26.7.3
+2026-12-19T13:37:16.3407770Z 25G342
+2026-12-19T13:37:16.3408090Z ##[endgroup]
+2026-12-19T13:37:16.3408430Z ##[group]Runner Image
+2026-12-19T13:37:16.3408860Z Image: macos-26-arm64
+2026-12-19T13:37:16.3409320Z Version: 20261215.0569.1
+2026-12-19T13:37:16.3412740Z Included Software: https://github.com/actions/runner-images/blob/macos-26-arm64/20261215.0569/images/macos/macos-26-arm64-Readme.md
+2026-12-19T13:37:16.3415230Z Image Release: https://github.com/actions/runner-images/releases/tag/macos-26-arm64%2F20261215.0569
+2026-12-19T13:37:16.3415920Z ##[endgroup]
+2026-12-19T13:37:16.3416770Z ##[group]GITHUB_TOKEN Permissions
+2026-12-19T13:37:16.3418400Z Contents: write
+2026-12-19T13:37:16.3418750Z Metadata: read
+2026-12-19T13:37:16.3419920Z ##[endgroup]
+2026-12-19T13:37:16.3421740Z Secret source: Actions
+2026-12-19T13:37:16.3422310Z Cache mode: write
+2026-12-19T13:37:16.3422780Z Prepare workflow directory
+2026-12-19T13:37:16.3732070Z Prepare all required actions
+2026-12-19T13:37:16.3784730Z Getting action download info
+2026-12-19T13:37:16.6529250Z Download action repository 'actions/checkout@v4' (SHA:11d5960a326750d5838078e36cf38b85af677262)
+2026-12-19T13:37:17.0348300Z Download action repository 'actions/setup-java@v4' (SHA:cf277c60eb25467037889841efdb72551f06f6c3)
+2026-12-19T13:37:17.9147800Z Download action repository 'actions/cache@v4' (SHA:0057852bfaa89a56745cba8c7296529d2fc39830)
+2026-12-19T13:37:18.0255980Z Download action repository 'actions/upload-artifact@v4' (SHA:ea165f8d65b6e75b540449e92b4886f43607fa02)
+2026-12-19T13:37:18.2982580Z Complete job name: ipa

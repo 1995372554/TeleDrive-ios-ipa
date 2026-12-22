@@ -1,0 +1,14 @@
+2026-12-22T05:31:39.9420000Z Evaluating ipa.if
+2026-12-22T05:31:39.9420000Z Evaluating: success()
+2026-12-22T05:31:39.9420000Z Result: true
+2026-12-22T05:31:40.0860000Z Requested labels: macos-26
+2026-12-22T05:31:40.0860000Z Job defined at: 1995372554/TeleDrive-ios-ipa/.github/workflows/ios.yml@refs/heads/master
+2026-12-22T05:31:40.0860000Z Waiting for a runner to pick up this job...
+2026-12-22T05:31:40.4700000Z Job is waiting for a hosted runner to come online.
+2026-12-22T05:31:40.4700000Z Job is about to start running on the hosted runner: GitHub Actions 1000000167
+2026-12-22T05:36:40.6830000Z Requested labels: macos-26
+2026-12-22T05:36:40.6830000Z Job defined at: 1995372554/TeleDrive-ios-ipa/.github/workflows/ios.yml@refs/heads/master
+2026-12-22T05:36:40.6830000Z Waiting for a runner to pick up this job...
+2026-12-22T05:41:40.9360000Z Requested labels: macos-26
+2026-12-22T05:41:40.9360000Z Job defined at: 1995372554/TeleDrive-ios-ipa/.github/workflows/ios.yml@refs/heads/master
+2026-12-22T05:41:40.9360000Z Waiting for a runner to pick up this job...
