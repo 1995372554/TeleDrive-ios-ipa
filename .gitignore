@@ -49,3 +49,8 @@ build*.log
 _ktverify/
 build-verify/
 
+# scratch from iterating on the iOS build (logs pulled from CI, throwaway patch scripts)
+tmp-*
+chk_*.py
+logs*/
+

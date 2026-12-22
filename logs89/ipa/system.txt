@@ -1,8 +1,0 @@
-2026-12-19T13:37:14.1660000Z Requested labels: macos-26
-2026-12-19T13:37:14.1660000Z Job defined at: 1995372554/TeleDrive-ios-ipa/.github/workflows/ios.yml@refs/heads/main
-2026-12-19T13:37:14.1660000Z Waiting for a runner to pick up this job...
-2026-12-19T13:37:14.1660000Z Evaluating ipa.if
-2026-12-19T13:37:14.1660000Z Evaluating: success()
-2026-12-19T13:37:14.1660000Z Result: true
-2026-12-19T13:37:14.6670000Z Job is about to start running on the hosted runner: GitHub Actions 1000000132
-2026-12-19T13:37:14.6660000Z Job is waiting for a hosted runner to come online.
