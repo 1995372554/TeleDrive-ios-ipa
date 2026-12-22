@@ -2,7 +2,7 @@ import SwiftUI
 import Shared
 
 /// The gallery, matching the desktop tabs: everything, photos, videos - newest first, grouped by the
-/// day the file was sent.
+/// day the file was taken.
 ///
 /// The day grouping happens here rather than in Kotlin because the boundary is the user's calendar's
 /// and not UTC's: a photo sent at 23:30 belongs to that evening, and a midnight computed in Kotlin
@@ -34,13 +34,20 @@ struct GalleryView: View {
         let calendar = Calendar.current
         var buckets: [Date: [FileSnapshot]] = [:]
         for file in files {
-            let day = calendar.startOfDay(for: Date(timeIntervalSince1970: Double(file.dateSeconds)))
+            // Same bucket the Android build uses: the manifest's "date taken" (ct), not the day the
+            // message happened to be uploaded - a photo from last summer belongs to last summer.
+            let stamp = file.createdAtSeconds > 0 ? file.createdAtSeconds : file.dateSeconds
+            let day = calendar.startOfDay(for: Date(timeIntervalSince1970: Double(stamp)))
             buckets[day, default: []].append(file)
         }
         return buckets.keys.sorted(by: >).map { day in
             GalleryDay(
                 day: day,
-                files: (buckets[day] ?? []).sorted { $0.dateSeconds > $1.dateSeconds }
+                files: (buckets[day] ?? []).sorted {
+                    let left = $0.createdAtSeconds > 0 ? $0.createdAtSeconds : $0.dateSeconds
+                    let right = $1.createdAtSeconds > 0 ? $1.createdAtSeconds : $1.dateSeconds
+                    return left > right
+                }
             )
         }
     }

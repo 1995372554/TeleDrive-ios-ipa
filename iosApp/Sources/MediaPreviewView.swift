@@ -356,6 +356,16 @@ private struct PreviewInfoSheet: View {
         NavigationStack {
             List {
                 Section {
+                    row("名称", file.fileName)
+                    row("类型", typeText)
+                    if file.width > 0 && file.height > 0 {
+                        row("尺寸", "\(file.width) × \(file.height)")
+                    }
+                    if file.durationSeconds > 0 {
+                        row("时长", durationText)
+                    }
+                    row("拍摄时间", takenText)
+                    row("加入时间", addedText)
                     row("大小", sizeText)
                     row("存放方式", storageText)
                     row("所在目录", directoryText)
@@ -426,6 +436,33 @@ private struct PreviewInfoSheet: View {
         }
         .font(.subheadline)
     }
+
+    private var typeText: String {
+        if !file.mimeType.isEmpty { return file.mimeType }
+        let ext = (file.fileName as NSString).pathExtension
+        return ext.isEmpty ? "未知" : ext.uppercased()
+    }
+
+    private var durationText: String {
+        let total = Int(file.durationSeconds)
+        return String(format: "%d:%02d", total / 60, total % 60)
+    }
+
+    /// The date the picture was taken: the manifest's "date taken", same as the gallery bucket.
+    private var takenText: String {
+        let seconds = file.createdAtSeconds > 0 ? file.createdAtSeconds : file.dateSeconds
+        return Self.dateFormatter.string(from: Date(timeIntervalSince1970: Double(seconds)))
+    }
+
+    private var addedText: String {
+        Self.dateFormatter.string(from: Date(timeIntervalSince1970: Double(file.dateSeconds)))
+    }
+
+    private static let dateFormatter: DateFormatter = {
+        let formatter = DateFormatter()
+        formatter.dateFormat = "yyyy年M月d日 HH:mm"
+        return formatter
+    }()
 
     private var sizeText: String {
         let formatter = ByteCountFormatter()

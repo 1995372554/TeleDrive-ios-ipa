@@ -238,7 +238,11 @@ class IosAppFacade(
     private val transport = CInteropTdJsonTransport().also { transport ->
         // Before createClientId: TDLib's default handler prints to stdout and aborts the process
         // on a fatal error, and on a device neither is observable.
-        transport.installLogHandler(CInteropTdJsonTransport.LOG_LEVEL_INFO) { message ->
+        // Errors only. Every TDLib line at INFO went through the log callback into a file that is
+        // opened, appended and closed once per line, and on an account with hundreds of chats the
+        // sync emits tens of thousands of lines at launch - the callback was the reason startup
+        // sat on "restoring" for minutes while every request timed out.
+        transport.installLogHandler(CInteropTdJsonTransport.LOG_LEVEL_ERROR) { message ->
             SafeLog.w(TAG, "tdlib: " + message)
         }
     }
@@ -1238,6 +1242,15 @@ class IosAppFacade(
      * when encryption is on and suspicious when it is off, and an empty channel can be a rejected
      * send or a send that never started.
      */
+    /**
+     * The last [maxChars] characters of the log this process is writing, for the in-app viewer.
+     *
+     * The file is capped and only the tail is meaningful, so the shell asks for a tail rather than
+     * the whole file: an account syncing a large library can fill the cap in minutes.
+     */
+    fun readLogTail(maxChars: Int): String =
+        (SafeLog.sink as? IosFileLogSink)?.readTail(maxChars).orEmpty()
+
     fun exportLogs(onResult: (String?, String?) -> Unit) {
         scope.launch {
             val result = runCatching {
@@ -3147,11 +3160,18 @@ class IosAppFacade(
                 }
                 val containerPath = fetched ?: error("the download produced no file")
                 val readable = openIfSealed(remoteFileId, containerPath)
+                // A plain download is left in TDLib's own cache - a directory the user cannot
+                // browse, that the engine evicts when it likes, and whose absolute path changes on
+                // reinstall. The previous build recorded that path's file name and then looked for
+                // it in Documents: after a relaunch the record pointed at nothing, so every cached
+                // picture was "not downloaded" and the viewer tried to fetch it again even with
+                // the copy sitting on disk. Keep the promised copy in Documents like a sealed one.
+                val saved = intoDownloadDirectory(readable, knownFile(remoteFileId)?.fileName)
                 updateDownload(remoteFileId) {
                     it.copy(
                         transferredBytes = it.totalBytes,
                         state = DownloadState.COMPLETED,
-                        localPath = readable
+                        localPath = saved
                     )
                 }
             }.onSuccess {
@@ -3325,6 +3345,22 @@ class IosAppFacade(
     }
 
     /**
+     * A path inside [IosStorageDirectories.downloads] for a finished download.
+     *
+     * A sealed file has already been written into Documents by [openIfSealed] and comes back
+     * unchanged. A plain file still sits in TDLib's cache, so it is copied out under its own name -
+     * the same promise "已下载到本机" gives. Returns the original when the copy fails, so a full
+     * disk still opens the file that is actually on the phone.
+     */
+    private fun intoDownloadDirectory(readable: String, fileName: String?): String {
+        if (readable.startsWith(directories.downloads + "/")) return readable
+        val name = fileName?.takeIf { it.isNotBlank() } ?: readable.substringAfterLast('/')
+        makeDirectory(directories.downloads)
+        val target = uniquePath(directories.downloads, name)
+        return if (copyFile(readable, target)) target else readable
+    }
+
+    /**
      * Uploads one local file into a drive chat, reporting progress as it goes.
      *
      * [mimeType] decides how Telegram stores the file. Sending everything as a document is what
@@ -3353,6 +3389,7 @@ class IosAppFacade(
         durationSeconds: Int,
         chatId: Long,
         folderPath: String,
+        createdAtSeconds: Int,
         onResult: (String?) -> Unit,
     ) {
         val totalBytes = runCatching { fileSizeOf(localPath) }.getOrDefault(0L)
@@ -3372,6 +3409,7 @@ class IosAppFacade(
                 height = height,
                 durationSeconds = durationSeconds,
                 folderPath = folderPath,
+                createdAtSeconds = createdAtSeconds,
             )
         }
         scope.launch {
@@ -3386,6 +3424,7 @@ class IosAppFacade(
                     durationSeconds = durationSeconds,
                     chatId = chatId,
                     folderPath = folderPath,
+                    createdAtSeconds = createdAtSeconds,
                 )
             }.exceptionOrNull()
             if (failure != null) {
@@ -3443,6 +3482,7 @@ class IosAppFacade(
         durationSeconds: Int,
         chatId: Long,
         folderPath: String,
+        createdAtSeconds: Int,
     ) {
         val plainSize = runCatching { fileSizeOf(localPath) }.getOrDefault(0L)
         require(plainSize > 0L) { "cannot upload a missing or empty file" }
@@ -3475,7 +3515,7 @@ class IosAppFacade(
             favorite = false,
             trashedAt = null,
             encrypted = encrypt,
-            createdAt = nowMillis,
+            createdAt = if (createdAtSeconds > 0) createdAtSeconds.toLong() * 1000L else nowMillis,
             modifiedAt = nowMillis,
             width = width.takeIf { it > 0 },
             height = height.takeIf { it > 0 },
@@ -3650,6 +3690,7 @@ class IosAppFacade(
             durationSeconds = 0,
             chatId = chatId,
             folderPath = "",
+            createdAtSeconds = 0,
             onResult = onResult,
         )
 
@@ -3777,6 +3818,7 @@ class IosAppFacade(
             durationSeconds = pending.durationSeconds,
             chatId = pending.chatId,
             folderPath = pending.folderPath,
+            createdAtSeconds = pending.createdAtSeconds,
             onResult = onResult,
         )
     }
@@ -3794,6 +3836,12 @@ class IosAppFacade(
      * own fields are the truth.
      */
     private fun manifestOf(caption: String): RemoteFileManifest? = manifestCodec.decode(caption)
+
+    /** The manifest's "date taken", converted from millis; the message date when it is absent. */
+    private fun manifestCreatedAtSeconds(manifest: RemoteFileManifest?, fallbackSeconds: Int): Int {
+        val created = manifest?.createdAt ?: 0L
+        return if (created > 0L) (created / 1000L).toInt() else fallbackSeconds
+    }
 
     private fun isSealedCaption(caption: String): Boolean = manifestCodec.isEncryptedManifest(caption)
 
@@ -3843,6 +3891,10 @@ class IosAppFacade(
             sizeBytes = manifest?.sizeBytes ?: sizeBytes,
             caption = caption,
             dateSeconds = dateSeconds,
+            createdAtSeconds = manifestCreatedAtSeconds(manifest, dateSeconds),
+            width = manifest?.width ?: 0,
+            height = manifest?.height ?: 0,
+            durationSeconds = manifest?.durationMs?.let { (it / 1000L).toInt() } ?: 0,
             encrypted = sealed,
             // Whether a key is present is a live question, so it is asked now rather than cached.
             locked = manifest == null && isLockedCaption(caption),
@@ -3879,6 +3931,10 @@ class IosAppFacade(
             sizeBytes = manifest?.sizeBytes ?: document.sizeBytes,
             caption = document.caption,
             dateSeconds = document.dateSeconds,
+            createdAtSeconds = manifestCreatedAtSeconds(manifest, document.dateSeconds),
+            width = manifest?.width ?: 0,
+            height = manifest?.height ?: 0,
+            durationSeconds = manifest?.durationMs?.let { (it / 1000L).toInt() } ?: 0,
             encrypted = sealed || (manifest?.encrypted ?: false),
             locked = locked,
             // Grouping is read straight out of the manifest the other clients already write, so a
@@ -4239,7 +4295,9 @@ data class UploadSnapshot(
      * Empty means the drive root. Without it a retried upload would silently reappear at the root,
      * which looks like the group was lost rather than like the retry worked.
      */
-    val folderPath: String = ""
+    val folderPath: String = "",
+    /** The "date taken" the shell read off the file; 0 means the upload time. Kept for retries. */
+    val createdAtSeconds: Int = 0
 ) {
     val isUploading: Boolean get() = state == UploadState.UPLOADING
     val isCompleted: Boolean get() = state == UploadState.COMPLETED
@@ -4278,6 +4336,15 @@ data class FileSnapshot(
     val sizeBytes: Long,
     val caption: String,
     val dateSeconds: Int,
+    /**
+     * When the file was taken/created, from the manifest's `ct` (the gallery's date bucket, the
+     * same field the Android build groups on). Falls back to the message date when a row carries
+     * no manifest, which is the only date a plain message has.
+     */
+    val createdAtSeconds: Int = dateSeconds,
+    val width: Int = 0,
+    val height: Int = 0,
+    val durationSeconds: Int = 0,
     /**
      * Whether the bytes on Telegram are a container rather than the file itself.
      *

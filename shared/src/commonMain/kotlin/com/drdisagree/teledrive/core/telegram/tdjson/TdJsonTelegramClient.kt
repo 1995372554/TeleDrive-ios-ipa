@@ -946,6 +946,13 @@ class TdJsonTelegramClient(
             )
             if (loaded.typeName() == "error") return
             delay(CHAT_LIST_SETTLE_MS)
+            // A drive shows up in the announced chats (see `rememberChat`) as soon as its page
+            // lands, and the chat list is ordered newest first. Once one is there, paging through
+            // the rest of a several-hundred-chat account buys nothing - it only floods the update
+            // stream and holds the launch on "restoring" while the queue drains.
+            if (chatHeads.values.any { isDriveTitle(it.title) }) {
+                return
+            }
         }
     }
 

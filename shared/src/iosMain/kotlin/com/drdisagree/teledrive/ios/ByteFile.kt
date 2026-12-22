@@ -55,6 +55,41 @@ internal fun readBytes(path: String): ByteArray? {
 }
 
 /**
+ * Copies [from] to [to] through a 64 KiB buffer, so a multi-gigabyte video does not have to fit in
+ * memory. Returns false on any failure and removes the half copy it wrote.
+ *
+ * Used to move a plain download out of TDLib's own cache into Documents: the engine's copy is
+ * evicted on its schedule and its container path changes on reinstall, while a "saved to this
+ * device" file has to survive both.
+ */
+@OptIn(ExperimentalForeignApi::class)
+internal fun copyFile(from: String, to: String): Boolean {
+    val input = fopen(from, "rb") ?: return false
+    try {
+        val output = fopen(to, "wb") ?: return false
+        try {
+            val buffer = ByteArray(64 * 1024)
+            buffer.usePinned { pinned ->
+                while (true) {
+                    val read = fread(pinned.addressOf(0), 1uL, buffer.size.toULong(), input)
+                    if (read == 0uL) break
+                    val written = fwrite(pinned.addressOf(0), 1uL, read, output)
+                    if (written != read) {
+                        remove(to)
+                        return false
+                    }
+                }
+            }
+        } finally {
+            fclose(output)
+        }
+    } finally {
+        fclose(input)
+    }
+    return true
+}
+
+/**
  * Writes [bytes] to [path] through a temporary file and a rename, so an interrupted write can
  * never leave a half-written credential file behind.
  */
@@ -73,7 +108,26 @@ internal fun writeBytes(path: String, bytes: ByteArray) {
         fclose(stream)
     }
     remove(path)
-    if (rename(temporary, path) != 0) error("cannot move $temporary into place")
+    if (rename(temporary, path) != 0) {
+        // The download history hit exactly this on device: the target could not be replaced even
+        // though the temp file was written in the same directory. Whatever is in the way (a
+        // leftover directory, a file the C call will not overwrite), clear it with Foundation and
+        // try once more; when the rename still refuses, write the destination directly so the
+        // record survives instead of being lost on every save.
+        NSFileManager.defaultManager.removeItemAtPath(path, null)
+        if (rename(temporary, path) != 0) {
+            val direct = fopen(path, "wb") ?: error("cannot move $temporary into place")
+            try {
+                val written = bytes.usePinned { pinned ->
+                    fwrite(pinned.addressOf(0), 1uL, bytes.size.toULong(), direct)
+                }
+                if (written.toInt() != bytes.size) error("short write to $path")
+            } finally {
+                fclose(direct)
+            }
+            remove(temporary)
+        }
+    }
 }
 
 /**

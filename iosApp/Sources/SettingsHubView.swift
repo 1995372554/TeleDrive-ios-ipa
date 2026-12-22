@@ -11,6 +11,8 @@ struct SettingsHubView: View {
     @State private var showingProxy = false
     @State private var showingSaved = false
     @State private var showingUploads = false
+    @State private var showingLogs = false
+    @State private var logNote: String?
 
     var body: some View {
         ScrollView {
@@ -20,6 +22,7 @@ struct SettingsHubView: View {
                 encryptionSection
                 networkSection
                 storageSection
+                diagnosticsSection
                 footer
             }
             .padding(.horizontal, 20)
@@ -39,6 +42,9 @@ struct SettingsHubView: View {
         }
         .sheet(isPresented: $showingUploads) {
             UploadsView()
+        }
+        .sheet(isPresented: $showingLogs) {
+            EngineLogSheet()
         }
         .task {
             model.reloadSettings()
@@ -239,6 +245,45 @@ struct SettingsHubView: View {
         }
     }
 
+    private var diagnosticsSection: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            TDSectionHeader(title: "诊断与日志")
+            VStack(spacing: 0) {
+                Button {
+                    showingLogs = true
+                } label: {
+                    SettingsRow(
+                        icon: "doc.text.magnifyingglass",
+                        tint: TD.primary,
+                        title: "查看引擎日志",
+                        subtitle: "这一台设备最近的日志尾巴，启动、上传和下载都记在这里。",
+                        showsChevron: true
+                    )
+                }
+                .buttonStyle(.plain)
+
+                Divider().overlay(TD.line.opacity(0.6))
+
+                Button {
+                    model.exportLogs { path, error in
+                        DispatchQueue.main.async {
+                            logNote = path.map { "已导出：\($0)" } ?? (error ?? "导出失败")
+                        }
+                    }
+                } label: {
+                    SettingsRow(
+                        icon: "square.and.arrow.up",
+                        tint: TD.primary,
+                        title: "导出日志到“文件”",
+                        subtitle: logNote ?? "导出一个 .log 到「文件」App 的 TeleDrive 目录，方便分享。"
+                    )
+                }
+                .buttonStyle(.plain)
+            }
+            .tdCard(padding: 14)
+        }
+    }
+
     private var footer: some View {
         Text("TeleDrive " + Bundle.main.versionString)
             .font(.system(size: 11))
@@ -287,5 +332,35 @@ private struct SettingsRow: View {
         }
         .padding(.vertical, 11)
         .contentShape(Rectangle())
+    }
+}
+
+/// The log viewer. A plain read-only tail: the file is capped on the Kotlin side, so there is no
+/// point paging a whole dump into SwiftUI.
+private struct EngineLogSheet: View {
+    @EnvironmentObject private var model: AppModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var text = ""
+
+    var body: some View {
+        NavigationStack {
+            ScrollView {
+                Text(text.isEmpty ? "日志还没有内容。" : text)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(TD.text)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(14)
+            }
+            .background(TD.bg.ignoresSafeArea())
+            .navigationTitle("引擎日志")
+            .navigationBarTitleDisplayMode(.inline)
+            .toolbar {
+                ToolbarItem(placement: .navigationBarTrailing) {
+                    Button("完成") { dismiss() }
+                }
+            }
+            .task { text = model.readLogTail() }
+        }
     }
 }

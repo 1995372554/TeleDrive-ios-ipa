@@ -1131,6 +1131,14 @@ final class AppModel: ObservableObject {
         // Set before the send starts, not after it returns: the marker is what tells the list,
         // once the new row appears, that it should scroll to it.
         noteUploadStarted(chatId: drive.chatId, fileName: fileName)
+        // The gallery buckets by the date the picture was taken (what the Android build stores in
+        // the manifest's `ct`), so the upload has to carry that date instead of the upload time.
+        // Files imported from the Files app keep their original creation date; anything else
+        // falls back to the modification date the same way the desktop build does.
+        let attributes = try? FileManager.default.attributesOfItem(atPath: localPath)
+        let createdDate = (attributes?[.creationDate] as? Date)
+            ?? (attributes?[.modificationDate] as? Date)
+        let createdSeconds = Int32(createdDate?.timeIntervalSince1970 ?? Date().timeIntervalSince1970)
         facade?.uploadFile(
             localId: localId,
             localPath: localPath,
@@ -1141,6 +1149,7 @@ final class AppModel: ObservableObject {
             durationSeconds: duration,
             chatId: drive.chatId,
             folderPath: folderPath,
+            createdAtSeconds: createdSeconds,
             onResult: { [weak self] message in
                 if let message {
                     self?.lastError = message
@@ -1452,6 +1461,12 @@ final class AppModel: ObservableObject {
             if let message { self.lastError = message }
             done(path, message)
         })
+    }
+
+    /// The tail of the engine log, for the in-app viewer. The file is capped on the Kotlin side;
+    /// reading the last 64K characters is plenty to see a startup, a send or a download.
+    func readLogTail() -> String {
+        facade?.readLogTail(maxChars: Int32(64 * 1024)) ?? ""
     }
 
     func importKeyBackup(path: String, passphrase: String, done: @escaping (String?) -> Void) {
