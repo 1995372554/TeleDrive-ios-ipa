@@ -112,3 +112,13 @@
 - 结果保存在会话内 `proxySpeeds`，编辑或删除代理会清掉对应的旧测速结果（延迟也一样）。
 - 页面底部说明同步改为：测速会临时切到该线路下载几秒真实文件、测完自动切回；测试期间正在传输的文件会短暂中断。
 - 若当前没有可采样的文件、连接在等待时间内未就绪、或下载失败，则只保留延迟结果，不显示速率（不编造数字）。
+
+
+## 13. 启动卡在「正在恢复会话…」30 秒（本轮修复）
+
+- 现象：每次冷启动都要在「正在恢复会话…」停 ~30 秒才进主界面（设备日志里 `W/IosAppFacade: could not apply the saved proxy | Timed out after 30s waiting for addProxy`，每次启动必现）。
+- 原因：`IosAppFacade.start()` 在 `client.start(stored)` **之前**就调了 `applyStoredProxyOnLaunch()`。而 TDLib 实例是在客户端发出第一个请求（`TdJsonTelegramClient.start()` 里的 `getOption("version")`）时才创建的，提前发出的 `addProxy` 没有任何一方应答，只能等 `TdJsonEngine.send` 默认的 30 秒超时；这段时间里授权状态停在 `UNINITIALIZED`，`RootView` 就一直显示「正在恢复会话…」。超时之后 `client.start` 才执行，TDLib 一建起实例，之前那个 `addProxy` 的迟到响应才冒出来（日志里的 `Late response for td-1-1`）。
+- 修复（`shared/src/iosMain/kotlin/com/drdisagree/teledrive/ios/IosAppFacade.kt`）：
+  - `start()` 里把 `applyStoredProxyOnLaunch()` 挪到 `client.start(stored)` 之后（仍在同一个协程内串行），这样 `addProxy` 发出时 TDLib 实例已经存在、马上能得到应答，保存的代理仍会在会话开始承载流量之前生效；
+  - 没有已存凭据的分支不再无条件调用 `applyStoredProxyOnLaunch()`（那个实例还不存在，只会白等 30 秒）；
+  - `submitCredentials()` 成功启动会话后补一次 `scope.launch { applyStoredProxyOnLaunch() }`，让「首次登录」路径也能用上保存的代理。

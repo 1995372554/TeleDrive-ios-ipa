@@ -561,15 +561,17 @@ class IosAppFacade(
         val stored = loadStoredCredentials()
         if (stored == null) {
             SafeLog.d(TAG, "start: no stored credentials yet")
-            scope.launch { applyStoredProxyOnLaunch() }
             return
         }
         scope.launch {
-            // Ahead of the sign-in replay, so the very first request already travels the saved
-            // route instead of failing once over a direct connection and then working.
-            applyStoredProxyOnLaunch()
+            // The replay has to come first: the TDLib instance only exists once the client has
+            // sent its first request (the version probe inside start). An addProxy sent before
+            // that is never answered - it sat on its 30 s timeout with the app showing
+            // "正在恢复会话…" the whole time. Queued behind the replay it answers at once and is
+            // still in place before the connection carries any traffic.
             runCatching { client.start(stored) }
                 .onFailure { SafeLog.e(TAG, "start: replaying credentials failed", it) }
+            applyStoredProxyOnLaunch()
         }
     }
 
@@ -592,6 +594,7 @@ class IosAppFacade(
                 // the next launch, or the app would be stuck failing before the user can retype.
                 storeCredentials(credentials)
             }.exceptionOrNull()
+            if (failure == null) scope.launch { applyStoredProxyOnLaunch() }
             val message = failure?.let { it.message ?: it::class.simpleName }
             deliver { onResult(message) }
         }
