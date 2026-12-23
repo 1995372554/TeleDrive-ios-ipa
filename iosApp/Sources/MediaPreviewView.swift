@@ -175,34 +175,45 @@ struct MediaPreviewView: View {
     /// the whole list in a scroller: the current square is kept centred as the pages change, and
     /// tapping a square jumps there.
     private var filmstrip: some View {
-        ScrollViewReader { reader in
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 8) {
-                    ForEach(Array(files.enumerated()), id: \.element.messageId) { position, file in
-                        Button {
-                            jump(to: position)
-                        } label: {
-                            FilmTile(file: file, current: position == index)
+        GeometryReader { strip in
+            ScrollViewReader { reader in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 8) {
+                        ForEach(Array(files.enumerated()), id: \.element.messageId) { position, file in
+                            Button {
+                                jump(to: position)
+                            } label: {
+                                FilmTile(file: file, current: position == index)
+                            }
+                            .buttonStyle(.plain)
+                            .id(position)
                         }
-                        .buttonStyle(.plain)
-                        .id(position)
+                    }
+                    // Half the leftover width on each side so the first and the last square can
+                    // still rest in the middle: without it the ends stop short and "centred"
+                    // would only be true for the middle of a long list.
+                    .padding(.horizontal, max(16, (strip.size.width - FilmTile.side) / 2))
+                    .padding(.vertical, 4)
+                }
+                .onChange(of: index) { position in
+                    withAnimation(.easeOut(duration: 0.25)) {
+                        reader.scrollTo(position, anchor: .center)
                     }
                 }
-                .padding(.horizontal, 16)
-                .padding(.vertical, 4)
-            }
-            .onChange(of: index) { position in
-                withAnimation(.easeOut(duration: 0.25)) {
-                    reader.scrollTo(position, anchor: .center)
-                }
-            }
-            .onAppear {
-                // After the first layout pass: before it the lazy row has no frames to scroll to.
-                DispatchQueue.main.async {
-                    reader.scrollTo(index, anchor: .center)
+                .onAppear {
+                    // After the first layout pass: before it the lazy row has no frames to scroll to.
+                    DispatchQueue.main.async {
+                        reader.scrollTo(index, anchor: .center)
+                    }
                 }
             }
         }
+        // The strip must report its own height. A horizontal ScrollView inside the chrome VStack
+        // otherwise claims every spare point: it grew to half the screen (the squares ended up in
+        // the middle) and, as it sat above the pager in the ZStack, it swallowed the swipe the
+        // pages were meant to receive. Fixed height = squares stay at the bottom and the rest
+        // of the screen belongs to the pager again.
+        .frame(height: FilmTile.side + 8)
         .padding(.bottom, 6)
     }
 
@@ -385,6 +396,10 @@ private struct ZoomableImage: View {
 
 /// One square of the filmstrip: the thumbnail when Telegram gave us one, a glyph otherwise.
 private struct FilmTile: View {
+    /// One side of a square, in points. The strip sizes itself from this, so the two cannot
+    /// drift apart when the design is tuned.
+    static let side: CGFloat = 52
+
     let file: FileSnapshot
     let current: Bool
 
@@ -405,7 +420,7 @@ private struct FilmTile: View {
                     .foregroundStyle(.white.opacity(0.6))
             }
         }
-        .frame(width: 52, height: 52)
+        .frame(width: Self.side, height: Self.side)
         .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 10, style: .continuous)

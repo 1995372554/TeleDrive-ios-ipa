@@ -26,8 +26,10 @@ struct RootView: View {
             } else if auth.isUninitialized && model.hasSavedAccount {
                 // TDLib has not reported a state yet and this device already holds an account:
                 // that is a restore in progress, not a sign-out. Showing the sign-in form here
-                // is what made every relaunch open on "登录" until the session came back.
-                StartingDiagnosticView()
+                // is what made every relaunch open on "登录" until the session came back, and the
+                // diagnostic page would still flash for the moment before TDLib reports a state,
+                // so the launch screen's own blank background is held until the tabs are ready.
+                Color(.systemBackground).ignoresSafeArea()
             } else if auth.needsCredentials {
                 PhoneEntryView()
             } else if auth.isWaitingForCode {
@@ -93,8 +95,14 @@ struct RootView: View {
             } else {
                 StartingDiagnosticView()
             }
-        } else {
+        } else if model.lastError != nil {
+            // The facade could not be built at all (missing container, unwritable directory).
+            // That is the one startup failure worth showing with its log attached.
             StartingDiagnosticView()
+        } else {
+            // First frame of a launch, before `AppModel.start()` has read anything: holding the
+            // launch screen's backdrop keeps this moment invisible.
+            Color(.systemBackground).ignoresSafeArea()
         }
     }
 }

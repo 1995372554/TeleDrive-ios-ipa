@@ -148,3 +148,16 @@
   - 底栏的外观与交互全部交给系统：液态玻璃、选中项透镜、按住拖动选中项并在松手时切换都是系统 TabBar 自带行为，App 里不再有任何 `Capsule`/渐变/模糊/手写动画去模拟它（第 14 节里自绘的玻璃底栏与本条冲突，以本条为准）。
 - `Info.plist` 移除 `UIDesignRequiresCompatibility`。
 - 说明：`.preferredColorScheme(.light)` 保留——这套配色是固定浅色设计（`TD.bg` 等没有深色变体），系统 TabBar 因此拿到的是浅色材质；未做深色主题。改动只能经 CI 编译验证，未在真机 iOS 26 上核对拖动透镜的实际观感。
+
+## 17. 预览页不能翻页 / 胶片条跑到屏幕中间 + 启动闪诊断页（本轮修复）
+
+- 现象一：图片查看页的大图左右滑不动，只有底部小预览图条能滚；胶片条不在底部，缩略图横在屏幕中间、下方全黑。
+- 根因（`iosApp/Sources/MediaPreviewView.swift`）：第 14 节把 `filmstrip` 改成横向 `ScrollView` 后没给它高度。它和 `Spacer` 都是弹性子视图，`VStack` 把空余高度对半分——这条 `ScrollView` 因此撑到半屏，缩略图在其内垂直居中；它又位于 `ZStack` 里 `pager` 之上，横向拖动全被它接走，分页 `ScrollView` 收不到手势。
+- 修复：
+  - 胶片条改用 `GeometryReader` 量宽，外层 `.frame(height: FilmTile.side + 8)`（60 pt）固定高度 → 回到屏幕底部一条，其余屏幕归还 `pager`；
+  - 横向内边距 `max(16, (宽度 - 52) / 2)`，首尾两格也能滚到正中，`scrollTo(index, anchor: .center)` 对整条列表都成立；
+  - 格子边长提为 `FilmTile.side` 常量，条高与格子不再各写一个数；
+  - 翻页自动居中跟随、点格子跳页、高亮描边只画在当前格上，均照旧；其它页面未动。
+- 现象二：启动时闪一下「正在恢复会话…」的诊断页。
+- 根因（`iosApp/Sources/RootView.swift`）：`auth.isUninitialized && hasSavedAccount` 时渲染 `StartingDiagnosticView`，TDLib 回到 Ready 前那一瞬就画了出来；第一帧（`auth` 仍为 nil）同样落到诊断页。
+- 修复：恢复会话期间、以及启动第一帧（尚无状态也无错误）渲染 `Color(.systemBackground)`，与 `UILaunchScreen` 的空白启动屏一致，`auth.isReady` 后直接进 `MainTabsView`；仅当 `model.lastError != nil`（facade 都没建起来）才显示诊断页与日志入口。
