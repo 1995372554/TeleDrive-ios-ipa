@@ -48,8 +48,6 @@
     </array>
     <key>UIRequiresFullScreen</key>
     <false/>
-    <key>UIDesignRequiresCompatibility</key>
-    <true/>
     <key>LSSupportsOpeningDocumentsInPlace</key>
     <true/>
     <key>UIFileSharingEnabled</key>

@@ -137,3 +137,14 @@
 - 现象：在图库里点开一张图翻页时，前后顺序和图库网格里的排列对不上。
 - 原因：网格把文件按「拍摄日」（有 `createdAtSeconds` 用它，否则用消息日期）分天、天与天从新到旧、同一天内也按拍摄时间从新到旧；而查看器拿到的是 `IosAppFacade.galleryFiles` 返回的原始列表，那份按消息日期 `dateSeconds` 排序——「早拍晚传」的照片在两处排的位置自然不同。
 - 修复（`iosApp/Sources/GalleryView.swift`）：新增 `orderedFiles`——把 `days` 展平（天从新到旧、同一天内从新到旧）后交给 `MediaPreviewView(files:start:)`。点到的格子与打开的页现在是同一项、同一顺序，胶片条也随之按图库顺序排列；Kotlin 侧排序未动（那天分组要用用户日历，只能留在 Swift 里做）。
+
+## 16. 底部导航改用系统原生 TabBar（iOS 26 液态玻璃 / 透镜拖动）
+
+- 根因：`iosApp/Resources/Info.plist` 里有 `UIDesignRequiresCompatibility = true`，它让 iOS 26 按旧版（非液态玻璃）外观绘制整个 App；同时第 14 节把底栏换成了自绘的 `TDTabBar`（`safeAreaInset` + `Capsule`/`glassEffect`），系统自带的液态透镜与拖动切换因此看不到。
+- 改法（`iosApp/Sources/MainTabsView.swift`）：
+  - 删掉 `TDTabBar`（保留 `MainTab` 与四个页面的 `NavigationStack`），底部改由系统 `TabView` 承载：iOS 18+ 用 `Tab("驱动器", systemImage: "house.fill", value: MainTab.drives) { … }` 四条，选中状态仍是 `@State tab: MainTab`，主页快捷入口的 `tab = .settings/.files/.gallery` 不变；
+  - iOS 26 再加 `.tabBarMinimizeBehavior(.onScrollDown)`（滚动时收起为图标），iOS 18–25 只加 Tab；iOS 16–17 回退 `TabView` + `.tabItem` + `.tag` 的同四栏；
+  - 去掉 `safeAreaInset(edge: .bottom)` 的自绘底栏与容器级 `.background(TD.bg.ignoresSafeArea())`：TabView 自己处理底部安全区，各页根视图本来就有自己的背景；
+  - 底栏的外观与交互全部交给系统：液态玻璃、选中项透镜、按住拖动选中项并在松手时切换都是系统 TabBar 自带行为，App 里不再有任何 `Capsule`/渐变/模糊/手写动画去模拟它（第 14 节里自绘的玻璃底栏与本条冲突，以本条为准）。
+- `Info.plist` 移除 `UIDesignRequiresCompatibility`。
+- 说明：`.preferredColorScheme(.light)` 保留——这套配色是固定浅色设计（`TD.bg` 等没有深色变体），系统 TabBar 因此拿到的是浅色材质；未做深色主题。改动只能经 CI 编译验证，未在真机 iOS 26 上核对拖动透镜的实际观感。
