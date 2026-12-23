@@ -131,3 +131,9 @@
 - 底部胶片条（`filmstrip`）由「只看前后各两张」改为**整个列表横向滚动**（`ScrollViewReader` + `LazyHStack`）：当前格随翻页居中，点格子跳到该页（`jump(to:)`）。
 - 图片解码移出主线程（`PreviewPage.present` 用 `Task.detached` + `UIImage.preparingForDisplay()`），换页时不会在首帧阻塞。
 - 说明：本次改动只能经 CI 编译验证，未在真机 iOS 26 上核验液态玻璃的实际观感。
+
+## 15. 图库查看器的翻页顺序与图库网格不一致（本轮修复）
+
+- 现象：在图库里点开一张图翻页时，前后顺序和图库网格里的排列对不上。
+- 原因：网格把文件按「拍摄日」（有 `createdAtSeconds` 用它，否则用消息日期）分天、天与天从新到旧、同一天内也按拍摄时间从新到旧；而查看器拿到的是 `IosAppFacade.galleryFiles` 返回的原始列表，那份按消息日期 `dateSeconds` 排序——「早拍晚传」的照片在两处排的位置自然不同。
+- 修复（`iosApp/Sources/GalleryView.swift`）：新增 `orderedFiles`——把 `days` 展平（天从新到旧、同一天内从新到旧）后交给 `MediaPreviewView(files:start:)`。点到的格子与打开的页现在是同一项、同一顺序，胶片条也随之按图库顺序排列；Kotlin 侧排序未动（那天分组要用用户日历，只能留在 Swift 里做）。

@@ -52,6 +52,18 @@ struct GalleryView: View {
         }
     }
 
+    /// The order the grid shows, flattened: day groups most recent first, and inside a day the
+    /// pictures newest first.
+    ///
+    /// The viewer pages through this list rather than through the raw media list. The two used
+    /// to disagree: the raw list is ordered by the day a message arrived, while the grid groups
+    /// by the day the picture was taken and sorts each day by that, so a photo taken last summer
+    /// and uploaded today sat one place in the grid and paged in quite another. The tile that
+    /// was tapped and the page that opens are now always the same item in the same order.
+    private var orderedFiles: [FileSnapshot] {
+        days.flatMap(\.files)
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             Picker("内容", selection: $tab) {
@@ -132,7 +144,7 @@ struct GalleryView: View {
             if let start = previewStart {
                 // The whole tab is handed over, so a swipe moves to the next picture rather than
                 // dead-ending on the one that was tapped.
-                MediaPreviewView(files: files, start: start)
+                MediaPreviewView(files: orderedFiles, start: start)
             }
         }
     }
