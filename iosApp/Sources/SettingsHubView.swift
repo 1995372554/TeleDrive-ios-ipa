@@ -13,6 +13,8 @@ struct SettingsHubView: View {
     @State private var showingUploads = false
     @State private var showingLogs = false
     @State private var logNote: String?
+    @State private var showingLogShare = false
+    @State private var logShareURL: URL?
 
     var body: some View {
         ScrollView {
@@ -45,6 +47,11 @@ struct SettingsHubView: View {
         }
         .sheet(isPresented: $showingLogs) {
             EngineLogSheet()
+        }
+        .sheet(isPresented: $showingLogShare) {
+            if let logShareURL {
+                LogShareView(url: logShareURL)
+            }
         }
         .task {
             model.reloadSettings()
@@ -279,6 +286,29 @@ struct SettingsHubView: View {
                     )
                 }
                 .buttonStyle(.plain)
+
+                Divider().overlay(TD.line.opacity(0.6))
+
+                Button {
+                    model.exportLogs { path, error in
+                        DispatchQueue.main.async {
+                            if let path {
+                                logShareURL = URL(fileURLWithPath: path)
+                                showingLogShare = true
+                            } else {
+                                logNote = error ?? "导出失败"
+                            }
+                        }
+                    }
+                } label: {
+                    SettingsRow(
+                        icon: "square.and.arrow.up.on.square",
+                        tint: TD.primary,
+                        title: "分享日志文件",
+                        subtitle: "把日志作为 .log 文件发给别人：系统分享面板里可以选微信、文件、隔空投送。"
+                    )
+                }
+                .buttonStyle(.plain)
             }
             .tdCard(padding: 14)
         }
@@ -341,6 +371,8 @@ private struct EngineLogSheet: View {
     @EnvironmentObject private var model: AppModel
     @Environment(\.dismiss) private var dismiss
     @State private var text = ""
+    @State private var shareURL: URL?
+    @State private var showingShare = false
 
     var body: some View {
         NavigationStack {
@@ -356,11 +388,41 @@ private struct EngineLogSheet: View {
             .navigationTitle("引擎日志")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
+                ToolbarItem(placement: .navigationBarLeading) {
+                    Button {
+                        model.exportLogs { path, _ in
+                            DispatchQueue.main.async {
+                                if let path {
+                                    shareURL = URL(fileURLWithPath: path)
+                                    showingShare = true
+                                }
+                            }
+                        }
+                    } label: {
+                        Label("分享", systemImage: "square.and.arrow.up")
+                    }
+                }
                 ToolbarItem(placement: .navigationBarTrailing) {
                     Button("完成") { dismiss() }
+                }
+            }
+            .sheet(isPresented: $showingShare) {
+                if let shareURL {
+                    LogShareView(url: shareURL)
                 }
             }
             .task { text = model.readLogTail() }
         }
     }
+}
+
+/// The system share sheet for an exported log file.
+private struct LogShareView: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+
+    func updateUIViewController(_ controller: UIActivityViewController, context: Context) {}
 }

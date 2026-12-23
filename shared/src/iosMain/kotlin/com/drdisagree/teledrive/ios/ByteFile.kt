@@ -33,6 +33,22 @@ import platform.posix.F_OK
 
 private const val MAX_STORED_BYTES = 1024 * 1024
 
+/**
+ * A suffix that makes one write's temporary file its own.
+ *
+ * Every download used the fixed name `<path>.tmp`, and downloads run side by side on
+ * [kotlinx.coroutines.Dispatchers.IO]. Two saves at the same moment therefore opened the same
+ * temporary file: the first one renamed it away, the second one's `rename` then failed with
+ * "cannot move … into place" - the error the download history kept logging on device while
+ * records were being lost. Random names remove the sharing rather than hiding the failure.
+ */
+private fun writeSuffix(): String {
+    val bytes = Arc4RandomSource.nextBytes(6)
+    return bytes.joinToString("") { byte ->
+        (byte.toInt() and 0xFF).toString(16).padStart(2, '0')
+    }
+}
+
 /** Reads [path], or returns null when it does not exist or cannot be read. */
 @OptIn(ExperimentalForeignApi::class)
 internal fun readBytes(path: String): ByteArray? {
@@ -97,7 +113,7 @@ internal fun copyFile(from: String, to: String): Boolean {
 internal fun writeBytes(path: String, bytes: ByteArray) {
     // addressOf(0) is undefined for an empty array, and an empty credential blob has no meaning.
     require(bytes.isNotEmpty()) { "refusing to write an empty payload to $path" }
-    val temporary = "$path.tmp"
+    val temporary = "$path.${writeSuffix()}.tmp"
     val stream = fopen(temporary, "wb") ?: error("cannot open $temporary for writing")
     try {
         val written = bytes.usePinned { pinned ->
@@ -165,6 +181,24 @@ internal fun copyFilesIfMissing(from: String, to: String) {
         }
     } finally {
         closedir(directory)
+    }
+}
+
+/** Names directly inside [directory], without "." and ".."; empty when it cannot be opened. */
+@OptIn(ExperimentalForeignApi::class)
+internal fun listFileNames(directory: String): List<String> {
+    val handle = opendir(directory) ?: return emptyList()
+    try {
+        val names = mutableListOf<String>()
+        while (true) {
+            val item = readdir(handle) ?: break
+            val name = item.pointed.d_name.toKString()
+            if (name == "." || name == "..") continue
+            names += name
+        }
+        return names
+    } finally {
+        closedir(handle)
     }
 }
 

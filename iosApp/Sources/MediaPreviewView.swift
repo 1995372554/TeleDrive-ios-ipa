@@ -34,6 +34,12 @@ struct MediaPreviewView: View {
         files.indices.contains(index) ? files[index] : nil
     }
 
+    /// Height the pages keep clear at the bottom: the filmstrip's own box plus its padding, so a
+    /// tall picture is never painted under the strip. Zero when there is no strip (one picture).
+    private var filmstripInset: CGFloat {
+        files.count > 1 ? FilmTile.side + 8 + 6 : 0
+    }
+
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
@@ -77,7 +83,8 @@ struct MediaPreviewView: View {
                             PreviewPage(
                                 file: file,
                                 isActive: offset == index,
-                                onZoom: { warmNeighbors() }
+                                onZoom: { warmNeighbors() },
+                                bottomInset: filmstripInset
                             )
                             .frame(width: proxy.size.width, height: proxy.size.height)
                             .id(offset)
@@ -101,7 +108,8 @@ struct MediaPreviewView: View {
                     PreviewPage(
                         file: file,
                         isActive: offset == index,
-                        onZoom: { warmNeighbors() }
+                        onZoom: { warmNeighbors() },
+                        bottomInset: filmstripInset
                     )
                     .tag(offset)
                 }
@@ -236,6 +244,8 @@ private struct PreviewPage: View {
     /// Called when a pinch starts: the viewer warms the neighbours again, so zooming keeps the
     /// "fetch what is beside the picture" promise of the setting.
     let onZoom: () -> Void
+    /// Kept clear at the bottom so the filmstrip (an overlay) does not cover the page's own media.
+    let bottomInset: CGFloat
 
     @EnvironmentObject private var model: AppModel
     @State private var image: UIImage?
@@ -259,8 +269,10 @@ private struct PreviewPage: View {
             Color.black
             if let image {
                 ZoomableImage(image: image, onZoom: onZoom)
+                    .padding(.bottom, bottomInset)
             } else if let player {
                 VideoPlayer(player: player)
+                    .padding(.bottom, bottomInset)
             } else if let note {
                 VStack(spacing: 10) {
                     Image(systemName: "arrow.down.circle")

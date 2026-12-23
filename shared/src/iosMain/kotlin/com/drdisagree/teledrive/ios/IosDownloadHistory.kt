@@ -4,6 +4,7 @@ import com.drdisagree.teledrive.core.common.SafeLog
 import com.drdisagree.teledrive.core.files.IosStorageDirectories
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import platform.Foundation.NSLock
 
 /**
  * One file this device has pulled out of a drive and kept.
@@ -76,7 +77,20 @@ internal class IosDownloadHistory(private val directories: IosStorageDirectories
     /** Kept between calls: the list publishes on every page, and this is read on each publish. */
     private var memo: MutableMap<String, DownloadRecord>? = null
 
-    fun load(): Map<String, DownloadRecord> {
+    /**
+     * Guards [memo] and the file behind it.
+     *
+     * Two downloads finishing at the same moment each read the history, add their own record and
+     * write the whole file back - the second write then left out the first one's record, and the
+     * save was gone after the next launch. The same overlap is what made the fixed-name temporary
+     * file race (see [writeBytes]). An `NSLock`, the primitive every other store in this module
+     * uses, keeps the read-modify-write whole.
+     */
+    private val lock = NSLock()
+
+    fun load(): Map<String, DownloadRecord> = withLock { loadLocked() }
+
+    private fun loadLocked(): Map<String, DownloadRecord> {
         memo?.let { return it }
         val loaded = readFile()
         if (loaded == null) {
@@ -104,31 +118,41 @@ internal class IosDownloadHistory(private val directories: IosStorageDirectories
         return map
     }
 
-    fun record(record: DownloadRecord) {
-        val current = LinkedHashMap(load())
+    fun record(record: DownloadRecord) = withLock {
+        val current = LinkedHashMap(loadLocked())
         current[record.remoteFileId] = record
         memo = current
         store(current.values.toList())
     }
 
-    fun forget(remoteFileIds: Collection<String>) {
-        if (remoteFileIds.isEmpty()) return
-        val current = LinkedHashMap(load())
+    fun forget(remoteFileIds: Collection<String>) = withLock {
+        if (remoteFileIds.isEmpty()) return@withLock
+        val current = LinkedHashMap(loadLocked())
         var changed = false
         remoteFileIds.forEach { id -> if (current.remove(id) != null) changed = true }
-        if (!changed) return
+        if (!changed) return@withLock
         memo = current
         store(current.values.toList())
     }
 
-    fun clear() {
+    fun clear() = withLock {
         memo = HashMap()
         runCatching { removeFile(path()) }
             .onFailure { SafeLog.w(TAG, "could not clear the download history", it) }
+        Unit
     }
 
     /** The record for [remoteFileId], or null when this device never saved it. */
-    fun record(remoteFileId: String): DownloadRecord? = load()[remoteFileId]
+    fun record(remoteFileId: String): DownloadRecord? = withLock { loadLocked()[remoteFileId] }
+
+    private inline fun <T> withLock(block: () -> T): T {
+        lock.lock()
+        try {
+            return block()
+        } finally {
+            lock.unlock()
+        }
+    }
 
     /**
      * Where a record's readable copy lives: `storedName` inside Documents, else the old absolute

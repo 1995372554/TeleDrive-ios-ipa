@@ -161,3 +161,15 @@
 - 现象二：启动时闪一下「正在恢复会话…」的诊断页。
 - 根因（`iosApp/Sources/RootView.swift`）：`auth.isUninitialized && hasSavedAccount` 时渲染 `StartingDiagnosticView`，TDLib 回到 Ready 前那一瞬就画了出来；第一帧（`auth` 仍为 nil）同样落到诊断页。
 - 修复：恢复会话期间、以及启动第一帧（尚无状态也无错误）渲染 `Color(.systemBackground)`，与 `UILaunchScreen` 的空白启动屏一致，`auth.isReady` 后直接进 `MainTabsView`；仅当 `model.lastError != nil`（facade 都没建起来）才显示诊断页与日志入口。
+
+## 18. 预览页大图被胶片条压住 + 已下载的图片打开仍「加载中」（本轮修复）
+
+- 现象一：大比例（竖长）的图片在预览页底部被胶片条盖住。
+- 改法（`iosApp/Sources/MediaPreviewView.swift`）：`filmstripInset = FilmTile.side + 8 + 6`（条高 60 + 底部 6）在有多张时传给 `PreviewPage`，图片与视频播放器 `.padding(.bottom, bottomInset)`，媒体区域底边停在胶片条上沿；只有一张（无胶片条）时为 0。
+- 现象二：本来已下载/缓存过的图片，打开一直「正在下载…」；左右滑一下会显示，退出再打开又变回加载中。
+- 根因（设备日志）：`cannot move ……/downloads.json.<随机>.tmp into place` / `could not record the download`，下载记录写盘反复失败——`ByteFile.writeBytes` 用固定名 `<path>.tmp`，几个下载同时在 IO 线程收尾时互相抢占同一个临时文件（先完成的 rename 走了它，后一个 rename 失败）；`IosDownloadHistory` 的「读→改→整文件写回」也没有锁，两个完成事件会互相覆盖。记录丢了以后 `prepareView` 找不到路径，只能重新下载。
+- 修复：
+  - `ByteFile.kt`：临时文件名改为 `<path>.<6 字节随机 hex>.tmp`（`Arc4RandomSource`），并抽出 `listFileNames` 供兜底查找用；
+  - `IosDownloadHistory.kt`：`load/record/forget/clear` 全部经 `NSLock`（`withLock { loadLocked() }`），整段读改写变成原子；
+  - `IosAppFacade.kt`：下载记录同时写 `localPath`（以后可只靠它打开）；`prepareView` 的候选路径依次为 存名路径 → 记录里的绝对路径（仍存在才用）→ 内存下载状态 → `findDownloadedCopy`（按文件名或 `" (n)"` 副本形状在下载目录里找）；`attachDownloaded` 用同一套 `readablePathOf`，列表也不会再误报「未下载」；删除保存文件时 `savedCopyPaths` 会把两处副本都清掉。
+- 说明：编译与运行表现只能经 CI + 真机确认；日志分享入口（设置页「分享日志文件」、引擎日志页左上角「分享」）为本轮同时新增，方便再把设备日志发回来。

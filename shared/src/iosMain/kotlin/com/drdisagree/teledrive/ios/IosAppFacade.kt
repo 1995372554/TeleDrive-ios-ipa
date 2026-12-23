@@ -2435,7 +2435,7 @@ class IosAppFacade(
         rows.filter { it.messageId in ids }.forEach { row ->
             val record = downloads.record(row.remoteFileId)
             if (record != null) {
-                storedPathOf(record)?.let { path -> runCatching { removeFile(path) } }
+                savedCopyPaths(record).forEach { path -> runCatching { removeFile(path) } }
                 downloads.forget(listOf(row.remoteFileId))
             }
         }
@@ -2673,7 +2673,7 @@ class IosAppFacade(
             deliver { onResult(null) }
             return
         }
-        storedPathOf(record)?.let { path ->
+        savedCopyPaths(record).forEach { path ->
             runCatching { removeFile(path) }
                 .onFailure { SafeLog.w(TAG, "could not delete $path", it) }
         }
@@ -2685,7 +2685,7 @@ class IosAppFacade(
     fun clearSavedFiles(onResult: (String?) -> Unit) {
         val records = downloads.load().values.toList()
         records.forEach { record ->
-            storedPathOf(record)?.let { path ->
+            savedCopyPaths(record).forEach { path ->
                 runCatching { removeFile(path) }
                     .onFailure { SafeLog.w(TAG, "could not delete $path", it) }
             }
@@ -3188,6 +3188,9 @@ class IosAppFacade(
                             DownloadRecord(
                                 remoteFileId = remoteFileId,
                                 fileName = known?.fileName ?: path.substringAfterLast('/'),
+                                // Both fields: the name survives a container change, the path is
+                                // what still opens when the copy never left TDLib's cache.
+                                localPath = path,
                                 // The name, not the path: see storedPathOf.
                                 storedName = path.substringAfterLast('/'),
                                 sizeBytes = known?.sizeBytes
@@ -3241,9 +3244,15 @@ class IosAppFacade(
     fun prepareView(remoteFileId: String, onResult: (String?, String?) -> Unit) {
         val record = runCatching { downloads.record(remoteFileId) }.getOrNull()
         val candidate = record?.let { storedPathOf(it) }
+            // A record can still name a copy that was never moved out of TDLib's cache, or one from
+            // before a container change: its absolute path is only trusted while it still opens.
+            ?: record?.localPath?.takeIf { it.isNotEmpty() && fileExists(it) }
             ?: _downloads.value[remoteFileId]
                 ?.localPath
                 ?.takeIf { it.isNotEmpty() && fileExists(it) }
+            // Last resort for a save whose record was pruned or never written: the file itself can
+            // still be sitting in the downloads directory under its own name.
+            ?: findDownloadedCopy(remoteFileId)
         if (candidate == null) {
             deliver { onResult(null, null) }
             return
@@ -3262,6 +3271,7 @@ class IosAppFacade(
                             DownloadRecord(
                                 remoteFileId = remoteFileId,
                                 fileName = known?.fileName ?: readable.substringAfterLast('/'),
+                                localPath = readable,
                                 storedName = readable.substringAfterLast('/'),
                                 sizeBytes = known?.sizeBytes ?: fileSize(readable),
                                 completedAtSeconds = record?.completedAtSeconds ?: currentTimeSeconds(),
@@ -4012,7 +4022,7 @@ class IosAppFacade(
             val record = saved[file.remoteFileId] ?: return@map file
             // A record whose copy is gone reads as "not downloaded" instead of as a path into a
             // container this install no longer has.
-            val path = storedPathOf(record) ?: return@map file.copy(localPath = null)
+            val path = readablePathOf(record) ?: return@map file.copy(localPath = null)
             if (file.localPath == path) file else file.copy(localPath = path)
         }
     }
@@ -4030,6 +4040,46 @@ class IosAppFacade(
         val name = record.storedName.ifEmpty { record.localPath.substringAfterLast('/') }
         if (name.isBlank()) return null
         val path = "${directories.downloads}/$name"
+        return if (fileExists(path)) path else null
+    }
+
+    /** The readable copy a record owns: its stored name first, then the absolute path it named
+     * (a copy that never left TDLib's cache, or one from before a container change). */
+    private fun readablePathOf(record: DownloadRecord): String? =
+        storedPathOf(record) ?: record.localPath.takeIf { it.isNotEmpty() && fileExists(it) }
+
+    /** Every readable copy a record can still own: the one in Documents and, if distinct, its
+     * absolute path (a copy that never left TDLib's cache). Used when the user deletes a save. */
+    private fun savedCopyPaths(record: DownloadRecord): List<String> {
+        val stored = storedPathOf(record)
+        val absolute = record.localPath.takeIf { it.isNotEmpty() && it != stored && fileExists(it) }
+        return listOfNotNull(stored, absolute)
+    }
+
+    /**
+     * A copy of [remoteFileId] that is in the downloads directory, found without a record.
+     *
+     * The record is the fast path, but it is pruned when the file behind it cannot be found and a
+     * new download then writes the same picture again: the bytes were already there, under the
+     * list's own file name or the `" (n)"` copy [uniquePath] makes. Matching only those two
+     * shapes keeps a different picture with a similar name from being handed back.
+     */
+    private fun findDownloadedCopy(remoteFileId: String): String? {
+        val name = knownFile(remoteFileId)?.fileName?.takeIf { it.isNotBlank() } ?: return null
+        val dot = name.lastIndexOf('.')
+        val stem = if (dot > 0) name.substring(0, dot) else name
+        val suffix = if (dot > 0) name.substring(dot) else ""
+        val prefix = "$stem ("
+        val names = listFileNames(directories.downloads)
+        val exact = names.firstOrNull { it == name }
+        val numbered = names.filter { candidate ->
+            candidate.startsWith(prefix) &&
+                candidate.endsWith(suffix) &&
+                candidate.length > prefix.length + suffix.length &&
+                candidate.substring(prefix.length, candidate.length - suffix.length).all { it.isDigit() }
+        }.minByOrNull { it.length }
+        val best = exact ?: numbered ?: return null
+        val path = "${directories.downloads}/$best"
         return if (fileExists(path)) path else null
     }
 
