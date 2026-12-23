@@ -122,3 +122,12 @@
   - `start()` 里把 `applyStoredProxyOnLaunch()` 挪到 `client.start(stored)` 之后（仍在同一个协程内串行），这样 `addProxy` 发出时 TDLib 实例已经存在、马上能得到应答，保存的代理仍会在会话开始承载流量之前生效；
   - 没有已存凭据的分支不再无条件调用 `applyStoredProxyOnLaunch()`（那个实例还不存在，只会白等 30 秒）；
   - `submitCredentials()` 成功启动会话后补一次 `scope.launch { applyStoredProxyOnLaunch() }`，让「首次登录」路径也能用上保存的代理。
+
+## 14. 底部导航换 iOS 26 液态玻璃；预览翻页与胶片条
+
+- 底部导航条（`MainTabsView.swift` 的 `TDTabBar`）重写：iOS 26 起改用系统液态玻璃——导航条本身与选中块是同一个 `GlassEffectContainer` 里的两块玻璃（`.glassEffect(.regular.interactive(), in: Capsule())`，选中块再叠 `.tint(TD.primary.opacity(0.45))`），选中块在导航条之上移动并随之折射、融合；iOS 16–25 保持原来的白色胶囊与浅蓝选中块（同一套布局）。
+- 选中块可拖动：手指按住导航条拖动时，选中块 1:1 跟手，最近的那一栏高亮，松手后弹到该栏并切换；轻点某一栏同样切换（`DragGesture(minimumDistance: 0)` 的高优先级手势；各栏仍是 `Button`，无障碍可用）。去掉导航条背后的不透明底色，让内容可以透到玻璃后面。
+- 预览翻页（`MediaPreviewView.swift` 的 `pager`）换成 iOS 17+ 的系统分页 `ScrollView`：`scrollTargetBehavior(.paging)` + `scrollPosition(id:)`，每页与查看器同宽；iOS 16 回退 `TabView(.page)`。之前的分页 `TabView` 会接管翻页的跟手与回弹，且相邻页要等滑到才建。
+- 底部胶片条（`filmstrip`）由「只看前后各两张」改为**整个列表横向滚动**（`ScrollViewReader` + `LazyHStack`）：当前格随翻页居中，点格子跳到该页（`jump(to:)`）。
+- 图片解码移出主线程（`PreviewPage.present` 用 `Task.detached` + `UIImage.preparingForDisplay()`），换页时不会在首帧阻塞。
+- 说明：本次改动只能经 CI 编译验证，未在真机 iOS 26 上核验液态玻璃的实际观感。

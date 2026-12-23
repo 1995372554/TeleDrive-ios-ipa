@@ -13,6 +13,8 @@ struct MediaPreviewView: View {
     let files: [FileSnapshot]
 
     @State private var index: Int
+    /// The page the horizontal scroller rests on (iOS 17+). Kept in step with `index`.
+    @State private var scrolledIndex: Int?
     @State private var showingInfo = false
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var model: AppModel
@@ -25,6 +27,7 @@ struct MediaPreviewView: View {
         self.files = media
         let position = media.firstIndex { $0.messageId == start?.messageId } ?? 0
         _index = State(initialValue: position)
+        _scrolledIndex = State(initialValue: position)
     }
 
     private var current: FileSnapshot? {
@@ -40,18 +43,7 @@ struct MediaPreviewView: View {
                     .font(.footnote)
                     .foregroundStyle(.white.opacity(0.8))
             } else {
-                TabView(selection: $index) {
-                    ForEach(Array(files.enumerated()), id: \.element.messageId) { offset, file in
-                        PreviewPage(
-                            file: file,
-                            isActive: offset == index,
-                            onZoom: { warmNeighbors() }
-                        )
-                            .tag(offset)
-                    }
-                }
-                .tabViewStyle(.page(indexDisplayMode: .never))
-                .ignoresSafeArea()
+                pager
                 chrome
             }
         }
@@ -63,6 +55,60 @@ struct MediaPreviewView: View {
         }
         .onAppear { warmNeighbors() }
         .onChange(of: index) { _ in warmNeighbors() }
+    }
+
+    /// The pages, side by side in one horizontal scroller.
+    ///
+    /// iOS 17's paged `ScrollView` is the system's own paging: the page follows the finger from
+    /// the first pixel, rubber-bands at the ends and settles with the system's deceleration
+    /// curve. The paged `TabView` it replaces (kept for iOS 16) is a scroll view underneath too,
+    /// but it reorders the transaction around the page change and builds a neighbour page only
+    /// as the swipe reaches it, which is what made a fast swipe drop frames.
+    ///
+    /// Every page is exactly the size of the viewer, so a page boundary and a scroll boundary
+    /// coincide - paging never has to guess a page width.
+    @ViewBuilder
+    private var pager: some View {
+        if #available(iOS 17.0, *) {
+            GeometryReader { proxy in
+                ScrollView(.horizontal) {
+                    LazyHStack(spacing: 0) {
+                        ForEach(Array(files.enumerated()), id: \.element.messageId) { offset, file in
+                            PreviewPage(
+                                file: file,
+                                isActive: offset == index,
+                                onZoom: { warmNeighbors() }
+                            )
+                            .frame(width: proxy.size.width, height: proxy.size.height)
+                            .id(offset)
+                        }
+                    }
+                    .scrollTargetLayout()
+                }
+                .scrollTargetBehavior(.paging)
+                .scrollPosition(id: $scrolledIndex, anchor: .center)
+                .scrollIndicators(.hidden)
+                .onChange(of: scrolledIndex) { position in
+                    if let position, position != index {
+                        index = position
+                    }
+                }
+            }
+            .ignoresSafeArea()
+        } else {
+            TabView(selection: $index) {
+                ForEach(Array(files.enumerated()), id: \.element.messageId) { offset, file in
+                    PreviewPage(
+                        file: file,
+                        isActive: offset == index,
+                        onZoom: { warmNeighbors() }
+                    )
+                    .tag(offset)
+                }
+            }
+            .tabViewStyle(.page(indexDisplayMode: .never))
+            .ignoresSafeArea()
+        }
     }
 
     /// Fetches the picture either side of the one on screen.
@@ -122,26 +168,53 @@ struct MediaPreviewView: View {
         .foregroundStyle(.white)
     }
 
-    /// The strip of neighbours the mock calls 「相邻照片」: two either side of the one on screen.
+    /// The strip of the whole list, scrolling sideways.
     ///
-    /// Tapping a square jumps straight to that page, so the pictures already fetched for the swipe
-    /// are the ones that appear.
+    /// It used to show only the five pictures around the one on screen, which meant the strip
+    /// could not be dragged and the picture on screen was always the middle square. Now it is
+    /// the whole list in a scroller: the current square is kept centred as the pages change, and
+    /// tapping a square jumps there.
     private var filmstrip: some View {
-        let start = max(0, index - 2)
-        let end = min(files.count, index + 3)
-        return HStack(spacing: 8) {
-            ForEach(start..<end, id: \.self) { position in
-                Button {
-                    withAnimation(.easeOut(duration: 0.18)) {
-                        index = position
+        ScrollViewReader { reader in
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 8) {
+                    ForEach(Array(files.enumerated()), id: \.element.messageId) { position, file in
+                        Button {
+                            jump(to: position)
+                        } label: {
+                            FilmTile(file: file, current: position == index)
+                        }
+                        .buttonStyle(.plain)
+                        .id(position)
                     }
-                } label: {
-                    FilmTile(file: files[position], current: position == index)
                 }
-                .buttonStyle(.plain)
+                .padding(.horizontal, 16)
+                .padding(.vertical, 4)
+            }
+            .onChange(of: index) { position in
+                withAnimation(.easeOut(duration: 0.25)) {
+                    reader.scrollTo(position, anchor: .center)
+                }
+            }
+            .onAppear {
+                // After the first layout pass: before it the lazy row has no frames to scroll to.
+                DispatchQueue.main.async {
+                    reader.scrollTo(index, anchor: .center)
+                }
             }
         }
         .padding(.bottom, 6)
+    }
+
+    /// Moves the pager to a page chosen from the strip (or with the keyboard on a Mac).
+    private func jump(to position: Int) {
+        guard files.indices.contains(position), position != index else { return }
+        index = position
+        if #available(iOS 17.0, *) {
+            withAnimation(.easeOut(duration: 0.22)) {
+                scrolledIndex = position
+            }
+        }
     }
 }
 
@@ -249,10 +322,21 @@ private struct PreviewPage: View {
             if isActive {
                 player.play()
             }
-        } else if let image = UIImage(contentsOfFile: path) {
-            self.image = image
         } else {
-            note = "无法显示这个文件。"
+            // Decoding a full-size photo took long enough to be felt as a hitch on the swipe that
+            // brought the page in. Decode it off the main thread and hand back a display-ready
+            // image, so the frame that swaps it in has nothing left to do but draw.
+            Task.detached(priority: .userInitiated) {
+                let decoded = UIImage(contentsOfFile: path)?.preparingForDisplay()
+                    ?? UIImage(contentsOfFile: path)
+                await MainActor.run {
+                    if let decoded {
+                        self.image = decoded
+                    } else {
+                        self.note = "无法显示这个文件。"
+                    }
+                }
+            }
         }
     }
 }
