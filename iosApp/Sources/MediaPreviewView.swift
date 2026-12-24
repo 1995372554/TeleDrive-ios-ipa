@@ -75,35 +75,20 @@ struct MediaPreviewView: View {
     /// coincide - paging never has to guess a page width.
     @ViewBuilder
     private var pager: some View {
-        if #available(iOS 17.0, *) {
+        if #available(iOS 18.0, *) {
+            // View-aligned, one page per gesture: `.paging` keeps the fling's momentum and can
+            // carry the scroller past several pages, which is what made the viewer land a photo or
+            // two away from where the swipe started. `alwaysByOne` clamps every gesture to the
+            // neighbour it heads for (iOS 18+).
             GeometryReader { proxy in
-                ScrollView(.horizontal) {
-                    LazyHStack(spacing: 0) {
-                        ForEach(Array(files.enumerated()), id: \.element.messageId) { offset, file in
-                            PreviewPage(
-                                file: file,
-                                isActive: offset == index,
-                                onZoom: { warmNeighbors() },
-                                bottomInset: filmstripInset
-                            )
-                            .frame(width: proxy.size.width, height: proxy.size.height)
-                            .id(offset)
-                        }
-                    }
-                    .scrollTargetLayout()
-                }
-                // View-aligned, one page per gesture: `.paging` keeps the fling's momentum and can
-                // carry the scroller past several pages, which is what made the viewer land a
-                // photo or two away from where the swipe started. `alwaysByOne` clamps every
-                // gesture to the neighbour it heads for.
-                .scrollTargetBehavior(.viewAligned(limitBehavior: .alwaysByOne))
-                .scrollPosition(id: $scrolledIndex, anchor: .center)
-                .scrollIndicators(.hidden)
-                .onChange(of: scrolledIndex) { position in
-                    if let position, position != index {
-                        index = position
-                    }
-                }
+                pagerContent(proxy)
+                    .scrollTargetBehavior(.viewAligned(limitBehavior: .alwaysByOne))
+            }
+            .ignoresSafeArea()
+        } else if #available(iOS 17.0, *) {
+            GeometryReader { proxy in
+                pagerContent(proxy)
+                    .scrollTargetBehavior(.viewAligned)
             }
             .ignoresSafeArea()
         } else {
@@ -120,6 +105,32 @@ struct MediaPreviewView: View {
             }
             .tabViewStyle(.page(indexDisplayMode: .never))
             .ignoresSafeArea()
+        }
+    }
+
+    @available(iOS 17.0, *)
+    private func pagerContent(_ proxy: GeometryProxy) -> some View {
+        ScrollView(.horizontal) {
+            LazyHStack(spacing: 0) {
+                ForEach(Array(files.enumerated()), id: \.element.messageId) { offset, file in
+                    PreviewPage(
+                        file: file,
+                        isActive: offset == index,
+                        onZoom: { warmNeighbors() },
+                        bottomInset: filmstripInset
+                    )
+                    .frame(width: proxy.size.width, height: proxy.size.height)
+                    .id(offset)
+                }
+            }
+            .scrollTargetLayout()
+        }
+        .scrollPosition(id: $scrolledIndex, anchor: .center)
+        .scrollIndicators(.hidden)
+        .onChange(of: scrolledIndex) { position in
+            if let position, position != index {
+                index = position
+            }
         }
     }
 

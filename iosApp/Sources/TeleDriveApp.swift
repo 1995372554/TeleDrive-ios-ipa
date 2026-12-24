@@ -839,7 +839,7 @@ final class AppModel: ObservableObject {
     /// keeps the file's own dates, the same fallback a file from Files gets.
     private static func takenDate(of item: PhotosPickerItem) async -> Date? {
         guard let identifier = item.itemIdentifier else { return nil }
-        let status = await PHPhotoLibrary.requestAuthorization(for: .readOnly)
+        let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
         guard status == .authorized || status == .limited else { return nil }
         let fetch = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil)
         return fetch.firstObject?.creationDate
