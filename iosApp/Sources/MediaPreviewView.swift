@@ -13,8 +13,6 @@ struct MediaPreviewView: View {
     let files: [FileSnapshot]
 
     @State private var index: Int
-    /// The page the horizontal scroller rests on (iOS 17+). Kept in step with `index`.
-    @State private var scrolledIndex: Int?
     @State private var showingInfo = false
     @Environment(\.dismiss) private var dismiss
     @EnvironmentObject private var model: AppModel
@@ -27,7 +25,6 @@ struct MediaPreviewView: View {
         self.files = media
         let position = media.firstIndex { $0.messageId == start?.messageId } ?? 0
         _index = State(initialValue: position)
-        _scrolledIndex = State(initialValue: position)
     }
 
     private var current: FileSnapshot? {
@@ -63,75 +60,26 @@ struct MediaPreviewView: View {
         .onChange(of: index) { _ in warmNeighbors() }
     }
 
-    /// The pages, side by side in one horizontal scroller.
+    /// The pages, side by side.
     ///
-    /// iOS 17's paged `ScrollView` is the system's own paging: the page follows the finger from
-    /// the first pixel, rubber-bands at the ends and settles with the system's deceleration
-    /// curve. The paged `TabView` it replaces (kept for iOS 16) is a scroll view underneath too,
-    /// but it reorders the transaction around the page change and builds a neighbour page only
-    /// as the swipe reaches it, which is what made a fast swipe drop frames.
-    ///
-    /// Every page is exactly the size of the viewer, so a page boundary and a scroll boundary
-    /// coincide - paging never has to guess a page width.
-    @ViewBuilder
+    /// This is the system's paged `TabView`: it keeps the selected page and the page on screen the
+    /// same thing, so the page that is looked at is always the one that loads itself, and one swipe
+    /// moves exactly one page. The paged `ScrollView` tried before let a single swipe land several
+    /// pages away and let the page on screen stop being the selected one (no image, just a spinner).
     private var pager: some View {
-        if #available(iOS 18.0, *) {
-            // View-aligned, one page per gesture: `.paging` keeps the fling's momentum and can
-            // carry the scroller past several pages, which is what made the viewer land a photo or
-            // two away from where the swipe started. `alwaysByOne` clamps every gesture to the
-            // neighbour it heads for (iOS 18+).
-            GeometryReader { proxy in
-                pagerContent(proxy)
-                    .scrollTargetBehavior(.viewAligned(limitBehavior: .alwaysByOne))
-            }
-            .ignoresSafeArea()
-        } else if #available(iOS 17.0, *) {
-            GeometryReader { proxy in
-                pagerContent(proxy)
-                    .scrollTargetBehavior(.viewAligned)
-            }
-            .ignoresSafeArea()
-        } else {
-            TabView(selection: $index) {
-                ForEach(Array(files.enumerated()), id: \.element.messageId) { offset, file in
-                    PreviewPage(
-                        file: file,
-                        isActive: offset == index,
-                        onZoom: { warmNeighbors() },
-                        bottomInset: filmstripInset
-                    )
-                    .tag(offset)
-                }
-            }
-            .tabViewStyle(.page(indexDisplayMode: .never))
-            .ignoresSafeArea()
-        }
-    }
-
-    @available(iOS 17.0, *)
-    private func pagerContent(_ proxy: GeometryProxy) -> some View {
-        ScrollView(.horizontal) {
-            LazyHStack(spacing: 0) {
-                ForEach(Array(files.enumerated()), id: \.element.messageId) { offset, file in
-                    PreviewPage(
-                        file: file,
-                        isActive: offset == index,
-                        onZoom: { warmNeighbors() },
-                        bottomInset: filmstripInset
-                    )
-                    .frame(width: proxy.size.width, height: proxy.size.height)
-                    .id(offset)
-                }
-            }
-            .scrollTargetLayout()
-        }
-        .scrollPosition(id: $scrolledIndex, anchor: .center)
-        .scrollIndicators(.hidden)
-        .onChange(of: scrolledIndex) { position in
-            if let position, position != index {
-                index = position
+        TabView(selection: $index) {
+            ForEach(Array(files.enumerated()), id: \.element.messageId) { offset, file in
+                PreviewPage(
+                    file: file,
+                    isActive: offset == index,
+                    onZoom: { warmNeighbors() },
+                    bottomInset: filmstripInset
+                )
+                .tag(offset)
             }
         }
+        .tabViewStyle(.page(indexDisplayMode: .never))
+        .ignoresSafeArea()
     }
 
     /// Fetches the picture either side of the one on screen.
@@ -243,11 +191,8 @@ struct MediaPreviewView: View {
     /// Moves the pager to a page chosen from the strip (or with the keyboard on a Mac).
     private func jump(to position: Int) {
         guard files.indices.contains(position), position != index else { return }
-        index = position
-        if #available(iOS 17.0, *) {
-            withAnimation(.easeOut(duration: 0.22)) {
-                scrolledIndex = position
-            }
+        withAnimation(.easeOut(duration: 0.22)) {
+            index = position
         }
     }
 }

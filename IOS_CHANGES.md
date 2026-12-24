@@ -183,3 +183,12 @@
 - 翻页：iOS 17+ 的 `scrollTargetBehavior(.paging)` 会带着惯性一次越过好几页，改为 `.viewAligned(limitBehavior: .alwaysByOne)`（一次手势最多一页），与 iOS 16 的 `TabView` 分支行为一致。
 - 「退出重进还是加载中」：设备日志显示下载历史跨安装保留，而 `documents/TeleDrive` 里的文件随安装消失（容器 Documents 随 App 一起被替换，Library 保留）。`IosStorageDirectories.downloads` 改到 `root/downloads`（与密钥、缓存同级的持久目录）；`start()` 里先把旧 `documents/TeleDrive` 的文件 `rename` 进新目录（失败退回复制，目标已存在则丢弃旧副本）；`logHeader` 增加 `# saved downloads` / `# download records` 两行，下次日志可直接看出是否是记录与文件对不上。文件不再出现在「文件」App 的 TeleDrive 目录（日志导出仍在 Documents）。
 - 图库日期（`iosApp/Sources/TeleDriveApp.swift`）：相册选图走 `PhotosPickerItem`，写出的临时文件创建时间是上传那一刻，所以图库总归到「今天」。上传前用 item 的 `itemIdentifier` 取 `PHAsset.creationDate`（需相册读取授权，Info.plist 已有 `NSPhotoLibraryUsageDescription`），把拍摄日期作为 `createdAtSeconds` 传给上传，manifest 的 `ct` 与图库分组因此按拍摄日；取不到或拒绝授权时回退到文件自身日期（与「文件」导入一致）。
+
+## 20. 预览翻页跳页 / 图片一直转圈（本轮修复）
+
+- 现象：图库点开一张图片只看到转圈（头部序号与文件名都对，但图片不加载）；超轻一划就跳到相隔五六张的图片；退出重进再打开仍是转圈。
+- 根因：上一轮把翻页换成了横向 `ScrollView` + `.scrollPosition(id:anchor:.center)` + `.viewAligned(limitBehavior: .alwaysByOne)`。设备上 `alwaysByOne` 并没有限制成一页（Apple 缺陷 FB16443192），而且滚动视图停下的页和绑定里的 `scrolledIndex` 会错位——`index` 已经是对的那张（头部文字由它来），真正占屏的那一页 `isActive` 却是 false，于是它的 `.task` 直接 return、`resolve()` 不跑，只留下默认的 `ProgressView`（没有任何说明文字）。第一下手势把真实停靠页的 id 回写给 `scrolledIndex`，看起来就像"跳了很远"。
+- 修复（`iosApp/Sources/MediaPreviewView.swift`）：
+  - 翻页改回系统分页的 `TabView(selection: $index)` + `.tabViewStyle(.page(indexDisplayMode: .never))`，去掉 `scrolledIndex`、`pagerContent(_:)` 与 iOS 17/18 的 ScrollView 分支：选中页与屏幕上那一页永远是同一张，一次手势只走一页，`isActive` 必然为 true，当前页自己的 `.task` 会加载；
+  - `jump(to:)` 只改 `index`（TabView 会动画过去）；底部胶片条的居中跟随、点选跳转、遮挡避让保持不变。
+- 说明：编译与真机行为需 CI + 设备确认；改动只触及 `MediaPreviewView.swift`。
