@@ -99,8 +99,8 @@ internal class IosDownloadHistory(private val directories: IosStorageDirectories
         // `readFile` hands back a list, so this is a plain filter: the map keyed by remote file id is
         // built below, once, from the records that survived the file check.
         //
-        // The check has to resolve the copy the same way the facade does - `storedName` inside
-        // Documents, not `localPath` - because a record written by this build carries no absolute
+        // The check has to resolve the copy the same way the facade does - `storedName` inside the
+        // downloads directory, not `localPath` - because a record written by this build carries no absolute
         // path at all (default ""), and testing that empty string dropped every saved file on the
         // next launch. That is what made cached pictures look undownloaded after a relaunch.
         val alive = loaded.filter { record ->
@@ -155,8 +155,8 @@ internal class IosDownloadHistory(private val directories: IosStorageDirectories
     }
 
     /**
-     * Where a record's readable copy lives: `storedName` inside Documents, else the old absolute
-     * path. Names survive a container change, paths do not.
+     * Where a record's readable copy lives: `storedName` inside the downloads directory, else the
+     * old absolute path. Names survive a container change, paths do not.
      */
     private fun resolvedPath(record: DownloadRecord): String {
         val name = record.storedName.ifEmpty { record.localPath.substringAfterLast('/') }

@@ -25,6 +25,7 @@ import com.drdisagree.teledrive.domain.model.LinkMetadata
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.channels.BufferOverflow
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.first
@@ -33,6 +34,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.channelFlow
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -122,6 +124,24 @@ class TdJsonTelegramClient(
     private var chatHeads: Map<Long, ChatHead> = emptyMap()
 
     private data class ChatHead(val title: String, val typeName: String)
+
+    /**
+     * Remote file id -> the numeric id TDLib uses, learned from every message object this session
+     * has parsed.
+     *
+     * `getRemoteFile` has to be asked once per content type and only one of the six answers for
+     * the right type: on a slow link that is up to six timeouts before a download can even start.
+     * The drive list already carries the answer - the message a row was mapped from names its own
+     * file - so keep it here. Copy-on-write plus `@Volatile`, the same shape as [chatHeads].
+     */
+    @Volatile
+    private var fileIdsByRemote: Map<String, Int> = emptyMap()
+
+    private fun rememberFileId(remoteFileId: String, fileId: Int) {
+        val current = fileIdsByRemote
+        if (current[remoteFileId] == fileId) return
+        fileIdsByRemote = current + (remoteFileId to fileId)
+    }
 
     private val startLock = Mutex()
     private var started = false
@@ -1817,6 +1837,9 @@ class TdJsonTelegramClient(
         val remote = file.objOrNull("remote") ?: return null
         val remoteFileId = remote.stringOrNull("id") ?: return null
         val uniqueId = remote.stringOrNull("unique_id") ?: remoteFileId
+        // The message knows the numeric file id; remembering it saves the download path from
+        // asking `getRemoteFile` (one request per content type) later on.
+        file.intOrNull("id")?.let { rememberFileId(remoteFileId, it) }
 
         return RemoteDocument(
             chatId = chatId,
@@ -1948,20 +1971,31 @@ class TdJsonTelegramClient(
     }
 
     private suspend fun resolveFileId(remoteFileId: String): Int? {
+        // Every message the list mapped already told us the numeric id. Ask that first: on a slow
+        // link `getRemoteFile` can take a whole timeout, and there are six content types to try.
+        fileIdsByRemote[remoteFileId]?.let { return it }
         // `getRemoteFile` wants the type the file is expected to have and refuses an identifier
         // that belongs to a different content type. A drive mixes both: an image uploaded from
         // here goes out as messagePhoto while a sealed file goes out as messageDocument, and a
         // lookup that only tried fileTypeDocument answered "Unknown remote file" for every
         // picture. The identifier itself is unique, so the other types are worth one attempt each.
         for (fileType in REMOTE_FILE_TYPES) {
-            val response = engine.send(
-                TdRequestBuilder("getRemoteFile")
-                    .str("remote_file_id", remoteFileId)
-                    .obj("file_type", tdObject(fileType)),
-                allowError = true,
-            )
+            // One slow attempt must not sink the whole lookup: the next type may answer at once,
+            // and an answer that arrives after the timeout is dropped instead of failing the call.
+            val response = runCatching {
+                engine.send(
+                    TdRequestBuilder("getRemoteFile")
+                        .str("remote_file_id", remoteFileId)
+                        .obj("file_type", tdObject(fileType)),
+                    allowError = true,
+                    timeout = FILE_LOOKUP_TIMEOUT,
+                )
+            }.getOrNull() ?: continue
             if (response.typeName() == "error") continue
-            response.intOrNull("id")?.let { return it }
+            response.intOrNull("id")?.let {
+                rememberFileId(remoteFileId, it)
+                return it
+            }
         }
         return null
     }
@@ -2337,31 +2371,71 @@ class TdJsonTelegramClient(
     override fun downloadDocument(remoteFileId: String): Flow<TelegramDownloadEvent> = channelFlow {
         val fileId = resolveFileId(remoteFileId)
             ?: throw TelegramException(-1, "Unknown remote file")
-        engine.send(
-            TdRequestBuilder("downloadFile")
-                .int("file_id", fileId)
-                .int("priority", DOWNLOAD_PRIORITY)
-                .num("offset", 0)
-                .num("limit", 0)
-                .bool("synchronous", false),
-            allowError = true,
-        )
-        downloadedFileIds.add(fileId)
-        var lastReported = -1L
-        while (true) {
-            val info = getFileInfo(fileId)
-            if (info.downloadedPrefixSize != lastReported) {
-                lastReported = info.downloadedPrefixSize
-                trySend(TelegramDownloadEvent.Progress(info.downloadedPrefixSize, info.sizeBytes))
+        // `updateFile` is the live signal TDLib pushes while a transfer runs; the poller is only a
+        // safety net for an update that was never pushed. Subscribe before the request and keep the
+        // subscription for the whole transfer: the old loop re-created its collector every 1.5 s,
+        // and an update that landed while none was attached - the shared flow keeps no replay - was
+        // lost for good.
+        val events = Channel<TelegramFileInfo>(Channel.UNLIMITED)
+        val updateJob = launch { fileUpdates(fileId).collect { events.send(it) } }
+        val pollJob = launch {
+            while (isActive) {
+                delay(PROGRESS_POLL_MS)
+                pollFileInfo(fileId)?.let { events.trySend(it) }
             }
-            if (info.isDownloadingCompleted) {
-                val path = info.localPath
-                    ?: throw TelegramException(-1, "Download finished without a path")
-                trySend(TelegramDownloadEvent.Completed(path, info.sizeBytes))
-                return@channelFlow
-            }
-            delay(POLL_INTERVAL_MS)
         }
+        try {
+            // A slow answer to `downloadFile` is not a refusal: TDLib may have accepted the
+            // transfer and its updates arrive on their own. Only an explicit error stops it here.
+            val accepted = runCatching {
+                engine.send(
+                    TdRequestBuilder("downloadFile")
+                        .int("file_id", fileId)
+                        .int("priority", DOWNLOAD_PRIORITY)
+                        .num("offset", 0)
+                        .num("limit", 0)
+                        .bool("synchronous", false),
+                    allowError = true,
+                )
+            }.getOrNull()
+            if (accepted != null && accepted.typeName() == "error") {
+                SafeLog.w(TAG, "downloadFile rejected for $remoteFileId: $accepted")
+                throw TelegramException(
+                    (accepted as? TdJson.Obj)?.intOrNull("code") ?: -1,
+                    (accepted as? TdJson.Obj)?.stringOrNull("message") ?: "Download refused",
+                )
+            }
+            downloadedFileIds.add(fileId)
+            var lastReported = -1L
+            while (true) {
+                val info = events.receive()
+                if (info.downloadedPrefixSize > lastReported) {
+                    lastReported = info.downloadedPrefixSize
+                    trySend(TelegramDownloadEvent.Progress(info.downloadedPrefixSize, info.sizeBytes))
+                }
+                if (info.isDownloadingCompleted) {
+                    val path = info.localPath
+                        ?: throw TelegramException(-1, "Download finished without a path")
+                    trySend(TelegramDownloadEvent.Completed(path, info.sizeBytes))
+                    break
+                }
+            }
+        } finally {
+            updateJob.cancel()
+            pollJob.cancel()
+        }
+    }
+
+    /** A `getFile` round trip that returns null instead of failing the transfer when it is slow. */
+    private suspend fun pollFileInfo(fileId: Int): TelegramFileInfo? {
+        val response = runCatching {
+            engine.send(
+                TdRequestBuilder("getFile").int("file_id", fileId),
+                allowError = true,
+            )
+        }.getOrNull() ?: return null
+        val file = response as? TdJson.Obj ?: return null
+        return file.takeIf { it.typeName() == "file" }?.let(::fileInfoOf)
     }
 
     override fun fileUpdates(fileId: Int): Flow<TelegramFileInfo> = channelFlow {
@@ -2487,6 +2561,14 @@ class TdJsonTelegramClient(
         const val DOWNLOAD_PRIORITY = 8
         const val STREAM_PRIORITY = 16
         const val POLL_INTERVAL_MS = 250L
+
+        /** How often the download poller asks TDLib for the file state, as a safety net for a
+         * missed `updateFile`. */
+        const val PROGRESS_POLL_MS = 2_000L
+
+        /** How long one `getRemoteFile` attempt may wait before the next content type is tried. */
+        val FILE_LOOKUP_TIMEOUT = 10.seconds
+
         const val DOWNLOAD_TIMEOUT_MS = 300_000L
 
         /** How often an upload is re-read while waiting for the server to take the payload. */

@@ -173,3 +173,13 @@
   - `IosDownloadHistory.kt`：`load/record/forget/clear` 全部经 `NSLock`（`withLock { loadLocked() }`），整段读改写变成原子；
   - `IosAppFacade.kt`：下载记录同时写 `localPath`（以后可只靠它打开）；`prepareView` 的候选路径依次为 存名路径 → 记录里的绝对路径（仍存在才用）→ 内存下载状态 → `findDownloadedCopy`（按文件名或 `" (n)"` 副本形状在下载目录里找）；`attachDownloaded` 用同一套 `readablePathOf`，列表也不会再误报「未下载」；删除保存文件时 `savedCopyPaths` 会把两处副本都清掉。
 - 说明：编译与运行表现只能经 CI + 真机确认；日志分享入口（设置页「分享日志文件」、引擎日志页左上角「分享」）为本轮同时新增，方便再把设备日志发回来。
+
+## 19. 照片打开一直「正在下载…」/ 翻页跳格 / 重进后变回未下载 / 图库日期（本轮修复）
+
+- 下载（`shared/.../tdjson/TdJsonTelegramClient.kt`）：
+  - `downloadDocument` 改为常驻订阅 `updateFile` 更新（`Channel`）+ 2 秒轮询兜底；旧实现每 1.5 秒新建一次 collector，漏掉的更新永久丢失，进度卡住即不结束；`downloadFile` 请求超时不再等于失败（TDLib 可能已接受，事件照常到来），只有明确的 `error` 才中止；
+  - `resolveFileId` 先查已学到的数字 file id（`toRemoteDocument` 解析消息时记住），没有才对六种内容类型各试一次 `getRemoteFile`，每次限 10 秒且失败不致命（旧实现六次 30 秒串行超时才会报「Unknown remote file」）；`getFile` 超时也不再拖垮整个下载。
+- 预览（`iosApp/Sources/MediaPreviewView.swift`）：`resolve()` 会等待已在进行的下载（"already downloading" 不算失败），共等约 300 轮并在失败后每 10 轮重新发起一次 `download`，不再第一轮无果就停在「正在下载…」。
+- 翻页：iOS 17+ 的 `scrollTargetBehavior(.paging)` 会带着惯性一次越过好几页，改为 `.viewAligned(limitBehavior: .alwaysByOne)`（一次手势最多一页），与 iOS 16 的 `TabView` 分支行为一致。
+- 「退出重进还是加载中」：设备日志显示下载历史跨安装保留，而 `documents/TeleDrive` 里的文件随安装消失（容器 Documents 随 App 一起被替换，Library 保留）。`IosStorageDirectories.downloads` 改到 `root/downloads`（与密钥、缓存同级的持久目录）；`start()` 里先把旧 `documents/TeleDrive` 的文件 `rename` 进新目录（失败退回复制，目标已存在则丢弃旧副本）；`logHeader` 增加 `# saved downloads` / `# download records` 两行，下次日志可直接看出是否是记录与文件对不上。文件不再出现在「文件」App 的 TeleDrive 目录（日志导出仍在 Documents）。
+- 图库日期（`iosApp/Sources/TeleDriveApp.swift`）：相册选图走 `PhotosPickerItem`，写出的临时文件创建时间是上传那一刻，所以图库总归到「今天」。上传前用 item 的 `itemIdentifier` 取 `PHAsset.creationDate`（需相册读取授权，Info.plist 已有 `NSPhotoLibraryUsageDescription`），把拍摄日期作为 `createdAtSeconds` 传给上传，manifest 的 `ct` 与图库分组因此按拍摄日；取不到或拒绝授权时回退到文件自身日期（与「文件」导入一致）。

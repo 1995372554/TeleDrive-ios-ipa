@@ -106,6 +106,19 @@ internal fun copyFile(from: String, to: String): Boolean {
 }
 
 /**
+ * Moves [from] to [to]: a plain rename when both sit on one filesystem, a copy plus delete when
+ * they do not. Used to pull the saved copies out of Documents, which this container replaces on
+ * an install, into the persistent downloads directory without doubling the bytes.
+ */
+@OptIn(ExperimentalForeignApi::class)
+internal fun moveFile(from: String, to: String): Boolean {
+    if (rename(from, to) == 0) return true
+    if (!copyFile(from, to)) return false
+    removeFile(from)
+    return true
+}
+
+/**
  * Writes [bytes] to [path] through a temporary file and a rename, so an interrupted write can
  * never leave a half-written credential file behind.
  */

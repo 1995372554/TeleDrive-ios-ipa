@@ -15,7 +15,10 @@ import kotlinx.coroutines.IO
  * subdirectory as a write failure rather than creating it on demand.
  */
 class IosStorageDirectories(
-    /** `NSDocumentDirectory`: user-visible content, survives a reinstall on the same device. */
+    /**
+     * `NSDocumentDirectory`: user-visible content. In this container it is replaced together
+     * with the app on an install, while the library below outlives one.
+     */
     val documents: String,
     /** `NSLibraryDirectory`: app state, database and the TDLib working set. */
     val library: String,
@@ -64,8 +67,19 @@ class IosStorageDirectories(
      */
     val driveCache: String = join(datastore, "cache")
 
-    /** Downloads land in Documents so they are reachable from the Files app. */
-    val downloads: String = join(documents, "TeleDrive")
+    /**
+     * Where the readable copies of downloaded files live.
+     *
+     * Under [root] rather than `documents`: the on-device log showed the download history
+     * surviving a rebuild while every file it named was gone — this container's Documents folder
+     * is replaced along with the app, the library is not. A copy that vanishes on the next
+     * install is worth nothing, so the copies sit next to the keys and the cache, which do
+     * persist. Files saved by earlier builds are moved over once in [IosAppFacade.start].
+     */
+    val downloads: String = join(root, "downloads")
+
+    /** Where builds up to this one saved downloads; moved into [downloads] once on launch. */
+    val legacyDownloads: String = join(documents, "TeleDrive")
 
     /** Every directory the app expects to exist, in creation order. */
     fun all(): List<String> = listOf(

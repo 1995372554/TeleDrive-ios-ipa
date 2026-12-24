@@ -92,7 +92,11 @@ struct MediaPreviewView: View {
                     }
                     .scrollTargetLayout()
                 }
-                .scrollTargetBehavior(.paging)
+                // View-aligned, one page per gesture: `.paging` keeps the fling's momentum and can
+                // carry the scroller past several pages, which is what made the viewer land a
+                // photo or two away from where the swipe started. `alwaysByOne` clamps every
+                // gesture to the neighbour it heads for.
+                .scrollTargetBehavior(.viewAligned(limitBehavior: .alwaysByOne))
                 .scrollPosition(id: $scrolledIndex, anchor: .center)
                 .scrollIndicators(.hidden)
                 .onChange(of: scrolledIndex) { position in
@@ -311,7 +315,7 @@ private struct PreviewPage: View {
     /// means the video was never downloaded - which is exactly the case a viewer should handle by
     /// downloading it, not by showing an error.
     private func resolve() async {
-        for _ in 0..<150 {
+        for round in 0..<300 {
             // A swipe cancels this task; without the check the loop would spin through its
             // remaining rounds, because the swallowed sleep error returns at once.
             if Task.isCancelled { return }
@@ -320,7 +324,10 @@ private struct PreviewPage: View {
                     continuation.resume(returning: (path, message))
                 }
             }
-            if let message = outcome.1 {
+            // "already downloading" is not a failure for this page - the transfer was started by
+            // another page or an earlier attempt and is still running. Keep watching for the copy
+            // instead of stopping on a message that means "wait".
+            if let message = outcome.1, message != "already downloading" {
                 note = message
                 return
             }
@@ -328,7 +335,12 @@ private struct PreviewPage: View {
                 present(path)
                 return
             }
-            if !startedDownload {
+            // A failed transfer is usually a slow answer from TDLib, not a missing file, so it is
+            // worth another attempt on its own. After a reported failure, try again every ten
+            // rounds: fast enough to recover, slow enough to keep one stubborn photo from turning
+            // into a request storm.
+            let failed = model.downloads.first { $0.remoteFileId == file.remoteFileId }?.isFailed == true
+            if !startedDownload || (failed && round % 10 == 0) {
                 startedDownload = true
                 note = "正在下载…"
                 model.download(file)

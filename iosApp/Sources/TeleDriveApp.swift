@@ -4,6 +4,7 @@ import AVFoundation
 import UniformTypeIdentifiers
 import UIKit
 import PhotosUI
+import Photos
 
 @main
 struct TeleDriveApp: App {
@@ -828,6 +829,22 @@ final class AppModel: ObservableObject {
         return (0, 0, 0)
     }
 
+    /// When the picked asset was taken, from the photo library.
+    ///
+    /// `loadTransferable` hands over bytes with no metadata, and the temporary file this app writes
+    /// for them was created a second ago, so the gallery would file every library upload under
+    /// "today". The picker item still carries its library identifier, whose asset has the
+    /// creation date the Photos app sorts by. Reading it uses the photo library access the
+    /// Info.plist already declares; a refused or unknown identifier returns nil and the upload
+    /// keeps the file's own dates, the same fallback a file from Files gets.
+    private static func takenDate(of item: PhotosPickerItem) async -> Date? {
+        guard let identifier = item.itemIdentifier else { return nil }
+        let status = await PHPhotoLibrary.requestAuthorization(for: .readOnly)
+        guard status == .authorized || status == .limited else { return nil }
+        let fetch = PHAsset.fetchAssets(withLocalIdentifiers: [identifier], options: nil)
+        return fetch.firstObject?.creationDate
+    }
+
     private func copyAndUpload(sourceURL: URL,
                                fileName: String,
                                mimeType: String,
@@ -1124,6 +1141,7 @@ final class AppModel: ObservableObject {
                             duration: Int32,
                             to drive: DriveSnapshot,
                             folderPath: String,
+                            takenDate: Date? = nil,
                             done: @escaping (String?) -> Void) {
         // Unique per transfer, not per file: sending the same asset twice is legitimate and the
         // two rows must stay distinguishable while both are in flight.
@@ -1133,10 +1151,13 @@ final class AppModel: ObservableObject {
         noteUploadStarted(chatId: drive.chatId, fileName: fileName)
         // The gallery buckets by the date the picture was taken (what the Android build stores in
         // the manifest's `ct`), so the upload has to carry that date instead of the upload time.
-        // Files imported from the Files app keep their original creation date; anything else
-        // falls back to the modification date the same way the desktop build does.
+        // A picture picked from the album has no usable date on disk - the bytes sit in a
+        // temporary file written a moment ago - so its date comes from the library asset
+        // ([takenDate]). Files imported from the Files app keep their original creation date;
+        // anything else falls back to the modification date the same way the desktop build does.
         let attributes = try? FileManager.default.attributesOfItem(atPath: localPath)
-        let createdDate = (attributes?[.creationDate] as? Date)
+        let createdDate = takenDate
+            ?? (attributes?[.creationDate] as? Date)
             ?? (attributes?[.modificationDate] as? Date)
         let createdSeconds = Int32(createdDate?.timeIntervalSince1970 ?? Date().timeIntervalSince1970)
         facade?.uploadFile(
@@ -1209,6 +1230,9 @@ final class AppModel: ObservableObject {
                 try payload.write(to: url)
 
                 let size = await Self.measure(url: url, data: payload, isVideo: isVideo)
+                // Read after the bytes are prepared: the lookup can wait on the photo library
+                // grant prompt, and nothing needs the date before the send starts.
+                let takenDate = await Self.takenDate(of: item)
                 sendUpload(localPath: url.path,
                            fileName: name,
                            mimeType: mime,
@@ -1217,6 +1241,7 @@ final class AppModel: ObservableObject {
                            duration: size.duration,
                            to: drive,
                            folderPath: folderPath,
+                           takenDate: takenDate,
                            done: done)
             } catch {
                 done(error.localizedDescription)

@@ -552,6 +552,14 @@ class IosAppFacade(
                 }.onFailure { SafeLog.w(TAG, "could not move the old thumbnail cache", it) }
             }
         }
+        // Downloads used to live in Documents. This container replaces that folder together with
+        // the app while the library survives, so the history kept naming files that were gone on
+        // the next install. Rename what is left into the persistent directory before anything
+        // reads the history - a rename costs no bytes and finishes before the first load().
+        if (fileExists(directories.legacyDownloads)) {
+            runCatching { moveLegacyDownloads() }
+                .onFailure { SafeLog.w(TAG, "could not move the old downloads", it) }
+        }
         // A staging container left by a previous process is never needed again: an upload cannot
         // survive a relaunch, so this is the one place they can be cleared for free.
         settings.takeStagingLeftovers().forEach { path ->
@@ -580,6 +588,32 @@ class IosAppFacade(
         scope.launch {
             runCatching { client.engine.close() }
             onDone()
+        }
+    }
+
+    /**
+     * Moves files an earlier build saved under `documents/TeleDrive` into the persistent
+     * downloads directory.
+     *
+     * Names are kept exactly as they were: a [DownloadRecord] stores only the name and rebuilds
+     * the path from the directory, so a file arriving under its old name is found again without
+     * touching the history. A file already present at the destination wins and the leftover is
+     * dropped.
+     */
+    private fun moveLegacyDownloads() {
+        val from = directories.legacyDownloads
+        val to = directories.downloads
+        makeDirectory(to)
+        for (name in listFileNames(from)) {
+            val source = "$from/$name"
+            val target = "$to/$name"
+            if (fileExists(target)) {
+                runCatching { removeFile(source) }
+                continue
+            }
+            if (!moveFile(source, target)) {
+                SafeLog.w(TAG, "could not move an old download: $name")
+            }
         }
     }
 
@@ -1299,6 +1333,11 @@ class IosAppFacade(
         append("# cachedFiles: ").append(_files.value.values.sumOf { it.size }).append('\n')
         append("# uploads in flight: ").append(_uploads.value.size).append('\n')
         append("# downloads in flight: ").append(_downloads.value.size).append('\n')
+        // The two counts below are the quickest way to see a download history that lost its files
+        // again: a record count that drops while the directory still holds pictures points at the
+        // path check, not at the download itself.
+        append("# saved downloads: ").append(listFileNames(directories.downloads).size).append('\n')
+        append("# download records: ").append(downloads.load().size).append('\n')
         // Says plainly that an early failure may be missing, so a reader does not conclude "this
         // never happened" from absence alone.
         append("# note: the on-device log is capped at 2 MiB; older lines are dropped\n")
